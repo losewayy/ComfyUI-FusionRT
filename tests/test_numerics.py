@@ -5,6 +5,8 @@ import sys
 import unittest
 from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import gguf
 import numpy as np
@@ -24,15 +26,16 @@ def add_comfyui_root():
     return None
 
 
-REPACKS = {"Q4_K": "Q4_KA", "Q4_0": "Q4_A", "Q8_0": "Q8_A"}
+REPACKS = {"Q4_K": "Q4_KA", "Q4_0": "Q4_A", "Q8_0": "Q8_A", "Q6_K": "Q6_A"}
 RAW_FORMATS = ("Q6_K", "Q4_K", "Q4_0", "Q8_0", "Q5_K", "Q2_K", "IQ4_XS", "MXFP4", "Q3_K")
-Q8_ACTIVATION_FORMATS = {"Q6_K", "Q4_K", "Q4_KA", "Q4_A", "Q8_A", "Q5_K", "IQ4_XS", "MXFP4"}
-BLOCK_256_FORMATS = ("Q6_K", "Q4_K", "Q4_KA", "Q4_A", "Q8_A", "Q5_K", "Q2_K", "IQ4_XS", "Q3_K")
+Q8_ACTIVATION_FORMATS = {"Q6_K", "Q6_A", "Q4_K", "Q4_KA", "Q4_A", "Q8_A", "Q5_K", "IQ4_XS", "MXFP4"}
+BLOCK_256_FORMATS = ("Q6_K", "Q6_A", "Q4_K", "Q4_KA", "Q4_A", "Q8_A", "Q5_K", "Q2_K", "IQ4_XS", "Q3_K")
 UNALIGNED_K = (32, 96, 128, 2688)
 DTYPES = (torch.float32, torch.float16, torch.bfloat16)
 KERNEL_REL_L2 = dict(zip(DTYPES, (1e-4, 1e-3, 6e-3)))
 MODEL_CASES = (
     ("Qwen-Image-2.1", "Q6_K", 2500, 4096, 4096),
+    ("Qwen-Image-2.1", "Q6_A", 2500, 4096, 4096),
     ("MiniMax-H3 video", "Q4_K", 65, 5376, 7168),
     ("MiniMax-H3-Image", "Q4_KA", 32, 5376, 5376),
     ("MOSS-Image", "IQ4_XS", 16, 3072, 3072),
@@ -124,7 +127,7 @@ def packed_fixture(bridge, format_name, n, k, seed=17):
     raw = make_raw_weight(source, n, k, seed)
     packed = raw
     if source != format_name:
-        packed, actual = bridge.repack_weight_cpu(raw, source, n, k)
+        packed, actual = bridge.repack_weight_cpu(raw, source, n, k, allow_q6_a=(format_name == "Q6_A"))
         if actual != format_name:
             raise AssertionError(f"Expected repack to {format_name}, got {actual}")
     return raw, source, packed
@@ -159,7 +162,7 @@ class BridgeTests(unittest.TestCase):
             with self.subTest(source=source, target=target):
                 n, k = 33, 768
                 raw, _, packed = packed_fixture(self.bridge, target, n, k)
-                self.assertEqual(self.bridge.repacked_format(source, n, k), target)
+                self.assertEqual(self.bridge.repacked_format(source, n, k, allow_q6_a=(target == "Q6_A")), target)
                 self.assertEqual(packed.shape, (n, self.bridge.row_bytes_for(target, k)))
                 self.assertEqual(packed.dtype, torch.uint8)
                 self.assertTrue(packed.is_contiguous())
@@ -176,6 +179,29 @@ class BridgeTests(unittest.TestCase):
                 with self.subTest(format=name, k=k):
                     with self.assertRaises(ValueError):
                         self.bridge.row_bytes_for(name, k)
+
+    def test_cuda_device_gate_rejects_cpu_invalid_index_and_pre_sm80(self):
+        bridge = self.bridge
+        with patch.object(bridge, "_C", SimpleNamespace()), patch.object(torch.cuda, "is_available", return_value=True):
+            self.assertFalse(bridge.is_cuda_device_supported("cpu"))
+            self.assertIn("CUDA device", bridge.cuda_device_unsupported_reason("cpu"))
+            self.assertFalse(bridge.is_cuda_device_supported(-1))
+            with patch.object(torch.cuda, "get_device_capability", return_value=(7, 5)):
+                self.assertFalse(bridge.is_cuda_device_supported(0))
+                self.assertIn("sm_80+", bridge.cuda_device_unsupported_reason(0))
+            with patch.object(torch.cuda, "get_device_capability", return_value=(8, 9)):
+                self.assertTrue(bridge.is_cuda_device_supported(0))
+                self.assertEqual(bridge.cuda_device_unsupported_reason(0), "")
+
+    def test_cuda_device_gate_reports_missing_compiled_image(self):
+        bridge = self.bridge
+        reason = "FusionRT extension contains no CUDA image for sm_89"
+        extension = SimpleNamespace(is_cuda_device_supported=lambda device: False,
+                                    cuda_device_unsupported_reason=lambda device: reason)
+        with patch.object(bridge, "_C", extension), patch.object(torch.cuda, "is_available", return_value=True), \
+             patch.object(torch.cuda, "get_device_capability", return_value=(8, 9)):
+            self.assertFalse(bridge.is_cuda_device_supported(torch.device("cuda:0")))
+            self.assertEqual(bridge.cuda_device_unsupported_reason(0), reason)
 
     def test_loader_eligibility_rejects_unaligned_k(self):
         from fusionrt_comfy.loader import is_eligible_packed_linear
@@ -201,6 +227,8 @@ class CudaNumericsTests(unittest.TestCase):
             raise unittest.SkipTest("FusionRT CUDA extension is unavailable")
         cls.bridge = ops_bridge
         cls.device = torch.device("cuda", torch.cuda.current_device())
+        if not ops_bridge.is_cuda_device_supported(cls.device):
+            raise unittest.SkipTest(ops_bridge.cuda_device_unsupported_reason(cls.device))
 
     def check_output(self, output, x, dense, bias, name):
         self.assertEqual(output.shape, (*x.shape[:-1], dense.shape[0]))
@@ -282,14 +310,13 @@ class CudaNumericsTests(unittest.TestCase):
         self.assertFalse(torch.equal(results[0][1], results[1][1]))
 
     def test_nvfp4_matches_comfy_kitchen_and_fp32_linear(self):
-        if torch.cuda.get_device_capability(self.device)[0] < 12:
-            self.skipTest("Native NVFP4 linear requires sm_120 or newer")
+        if not self.bridge.nvfp4_device_supported(self.device):
+            self.skipTest("Native NVFP4 requires sm_120+ and FP4-capable cuBLASLt")
         import comfy_kitchen as kitchen
         from comfy_kitchen.backends.eager import quantize_nvfp4 as reference_quantize
         from comfy_kitchen.float_utils import to_blocked
 
         bridge = self.bridge
-        self.assertTrue(bridge.nvfp4_device_supported(self.device))
         n, k = 131, 80
         self.assertEqual(bridge.nvfp4_swizzled_scale_bytes(n, k), 256 * 8)
         global_scale = 0.5
@@ -325,6 +352,32 @@ class CudaNumericsTests(unittest.TestCase):
                 torch.testing.assert_close(value, expected, rtol=2e-5, atol=2e-5)
                 rel_l2, _ = rel_l2_and_cos(value, expected)
                 print(f"\nNVFP4 {input_dtype} scale={activation_scale}: rel_l2={rel_l2:.6g}", flush=True)
+
+    def test_nvfp4_rejects_invalid_tensors(self):
+        bridge = self.bridge
+        self.assertFalse(bridge.nvfp4_device_supported("cpu"))
+        self.assertFalse(bridge.nvfp4_device_supported(-1))
+        x = torch.zeros((4, 32), device=self.device, dtype=torch.float16)
+        if not bridge.nvfp4_device_supported(self.device):
+            qdata = torch.zeros((4, 16), device=self.device, dtype=torch.uint8)
+            scales = torch.zeros(512, device=self.device, dtype=torch.uint8)
+            with self.assertRaisesRegex(RuntimeError, "NVFP4.*(requires|without)|built without NVFP4"):
+                bridge.nvfp4_linear(x, qdata, scales, 1.0)
+            return
+
+        qdata, scales = bridge.nvfp4_quantize_2d(x, 1.0)
+        with self.assertRaisesRegex(RuntimeError, "swizzled scale size"):
+            bridge.nvfp4_linear(x, qdata, scales[:-1], 1.0)
+        with self.assertRaisesRegex(RuntimeError, "swizzled scale size"):
+            bridge.nvfp4_dequantize_2d(qdata, scales[:-1], 1.0)
+        with self.assertRaisesRegex(RuntimeError, "float16 or bfloat16 input"):
+            bridge.nvfp4_linear(x.float(), qdata, scales, 1.0)
+        with self.assertRaisesRegex(RuntimeError, "same CUDA device"):
+            bridge.nvfp4_linear(x, qdata, scales.cpu(), 1.0)
+        with self.assertRaisesRegex(RuntimeError, "strided CUDA matrix"):
+            bridge.nvfp4_quantize_2d(x.cpu(), 1.0)
+        with self.assertRaisesRegex(RuntimeError, "uint8 or float8_e4m3fn"):
+            bridge.nvfp4_swizzle_scales(torch.zeros((4, 2), device=self.device))
 
 
 if __name__ == "__main__":

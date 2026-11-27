@@ -1,6 +1,7 @@
 import logging
 import sys
 from collections import Counter
+from importlib.util import find_spec
 from pathlib import Path
 from types import SimpleNamespace
 from weakref import WeakKeyDictionary, ref
@@ -48,8 +49,8 @@ def _gguf_path(folder, filename):
     return path
 
 
-def _scoped_method_injection(method, paths, wrap):
-    """Bind one instance method per path for the lifetime of a patcher injection."""
+def _scoped_method_injection(method, paths, wrap, **attributes):
+    """Bind the method and any companion attributes for the lifetime of an injection."""
     installed = WeakKeyDictionary()
 
     def restore(entries):
@@ -57,10 +58,11 @@ def _scoped_method_injection(method, paths, wrap):
             module = module_ref()
             if module is None:
                 continue
-            if previous is _MISSING:
-                vars(module).pop(method, None)
-            else:
-                vars(module)[method] = previous
+            for name, value in previous.items():
+                if value is _MISSING:
+                    vars(module).pop(name, None)
+                else:
+                    vars(module)[name] = value
 
     def inject(patcher):
         root = patcher.model
@@ -71,9 +73,13 @@ def _scoped_method_injection(method, paths, wrap):
             for path in paths:
                 module = root.get_submodule(path)
                 replacement = wrap(patcher, path, module, getattr(module, method))
-                entries.append((ref(module), vars(module).get(method, _MISSING)))
+                entries.append((ref(module), {
+                    name: vars(module).get(name, _MISSING) for name in (method, *attributes)
+                }))
                 setattr(module, method, replacement)
-        except Exception:
+                for name, value in attributes.items():
+                    setattr(module, name, value)
+        except BaseException:
             restore(entries)
             raise
         installed[root] = entries
@@ -169,6 +175,7 @@ def _ggml_injection(paths, bridge, supported_formats):
                 patcher is None
                 or tensor_class is None
                 or input.device.type != "cuda"
+                or not bridge.is_cuda_device_supported(input.device)
                 or input.dtype not in _FLOAT_DTYPES
                 or input.layout != torch.strided
                 or not input.ndim
@@ -211,16 +218,21 @@ def _ggml_injection(paths, bridge, supported_formats):
 
         return forward
 
-    return _scoped_method_injection(_GGML_FORWARD, paths, wrap)
+    return _scoped_method_injection(_GGML_FORWARD, paths, wrap, comfy_force_forward=True)
+
+
+def _get_apply_injection(patcher):
+    injections = patcher.get_injections(_APPLY_KEY)
+    return injections[0] if injections else patcher.get_attachment(_APPLY_KEY)
 
 
 def apply_fusionrt_ops(model: ModelPatcher, strict: bool = False) -> tuple[ModelPatcher, dict]:
     """Clone a MODEL and schedule an Apply hook for its compatible GGUF linears."""
-    from . import ops_bridge
+    from . import _extension_unavailable_message, ops_bridge
     from .quant import FusionRTOps, is_fusionrt_tensor
 
     stats = {"eligible": 0, "injected": 0, "demoted": 0, "by_format": {}}
-    if model.get_injections(_APPLY_KEY) or any(
+    if _get_apply_injection(model) or any(
         isinstance(module, FusionRTOps.Linear) or is_fusionrt_tensor(getattr(module, "weight", None))
         for module in model.model.modules()
     ):
@@ -228,6 +240,7 @@ def apply_fusionrt_ops(model: ModelPatcher, strict: bool = False) -> tuple[Model
 
     paths = []
     by_format = Counter()
+    has_ggml_linear = False
     supported_formats = frozenset(ops_bridge.supported_formats())
     with model.use_ejected():
         clone = model.clone()
@@ -235,6 +248,7 @@ def apply_fusionrt_ops(model: ModelPatcher, strict: bool = False) -> tuple[Model
             tensor_class = _ggml_tensor_class(module)
             if tensor_class is None or not isinstance(module.weight, tensor_class):
                 continue
+            has_ggml_linear = True
             if not module.is_ggml_quantized():
                 continue
             packed = _raw_ggml_weight(module, tensor_class, ops_bridge, supported_formats)
@@ -249,12 +263,19 @@ def apply_fusionrt_ops(model: ModelPatcher, strict: bool = False) -> tuple[Model
             by_format[packed[1]] += 1
 
     stats.update(eligible=len(paths), by_format=dict(by_format))
-    if not paths:
-        reason = "no compatible unpatched ComfyUI-GGUF Linear layers were found"
+    if not has_ggml_linear:
+        reason = "this MODEL has no ComfyUI-GGUF Linear layers. Install ComfyUI-GGUF and load a GGUF with its loader, or use FusionRT GGUF Loader directly"
+        if find_spec("gguf") is None:
+            reason += ". For ComfyUI-GGUF, install its Python 'gguf' package in ComfyUI's environment"
+    elif not paths:
+        reason = "all ComfyUI-GGUF layers are already patched or have unsupported formats or shapes. Try an unpatched GGUF or use FusionRT GGUF Loader"
     elif model.is_dynamic():
         reason = "the source uses dynamic VRAM. Restart ComfyUI with --disable-dynamic-vram and reload the GGUF"
     elif not ops_bridge.is_available():
-        reason = "the FusionRT _C extension is unavailable. Build it before applying FusionRT ops"
+        reason = _extension_unavailable_message()
+    elif not ops_bridge.is_cuda_device_supported(model.load_device):
+        detail = ops_bridge.cuda_device_unsupported_reason(model.load_device)
+        reason = f"packed CUDA is unavailable for the MODEL's load device ({detail.rstrip('.')})"
     else:
         clone.set_injections(_APPLY_KEY, [
             _ggml_injection(tuple(paths), ops_bridge, supported_formats),
@@ -264,8 +285,8 @@ def apply_fusionrt_ops(model: ModelPatcher, strict: bool = False) -> tuple[Model
 
     stats["demoted"] += len(paths)
     if strict:
-        raise RuntimeError(f"Apply FusionRT Ops: {reason}.")
-    _LOG.info("Apply FusionRT Ops: %s.", reason)
+        raise RuntimeError(f"Apply FusionRT Ops (strict): {reason.rstrip('.')}. Disable strict to keep the original model operations.")
+    _LOG.info("Apply FusionRT Ops: %s. Using the original model operations.", reason.rstrip("."))
     return clone, stats
 
 
@@ -286,11 +307,13 @@ class FusionRTGGUFLoader:
     @classmethod
     def INPUT_TYPES(cls):
         return {
-            "required": {"unet_name": (folder_paths.get_filename_list(_GGUF_UNET),)},
+            "required": {"unet_name": (folder_paths.get_filename_list(_GGUF_UNET), {
+                "tooltip": "Choose a supported diffusion model GGUF.",
+            })},
             "optional": {
-                "repack_for_mmq": ("BOOLEAN", {"default": True}),
-                "dequant_dtype": (list(_DEQUANT_DTYPES), {"default": "default"}),
-                "repack_q6_a": ("BOOLEAN", {"default": False}),
+                "repack_for_mmq": ("BOOLEAN", {"default": True, "tooltip": "Rearrange eligible weights on the CPU for the packed CUDA kernel."}),
+                "dequant_dtype": (list(_DEQUANT_DTYPES), {"default": "default", "tooltip": "Precision for quantized weights that must be loaded dense."}),
+                "repack_q6_a": ("BOOLEAN", {"default": False, "tooltip": "Repack Q6_K as Q6_A when repacking is enabled. This uses more storage."}),
             },
         }
 
@@ -314,19 +337,24 @@ class FusionRTGGUFCLIPLoader:
 
     @classmethod
     def INPUT_TYPES(cls):
+        gguf_files = folder_paths.get_filename_list(_GGUF_CLIP)
         return {
             "required": {
-                "clip_name": (folder_paths.get_filename_list(_GGUF_CLIP),),
-                "family": (["qwen_image", "minimax", "moss_image"],),
+                "clip_name": (gguf_files, {"tooltip": "Choose the main text encoder GGUF."}),
+                "family": (["qwen_image", "minimax", "moss_image"], {"tooltip": "Match the diffusion model family to select the correct encoder and tokenizer."}),
             },
-            "optional": {"repack_for_mmq": ("BOOLEAN", {"default": True})},
+            "optional": {
+                "repack_for_mmq": ("BOOLEAN", {"default": True, "tooltip": "Rearrange eligible encoder weights for the packed CUDA kernel."}),
+                "projector_name": (["", *gguf_files], {"default": "", "tooltip": "Choose the matching vision GGUF if its weights are separate."}),
+                "connector_name": (["", *gguf_files], {"default": "", "tooltip": "Choose the matching P-H3 Image connector GGUF if its weights are separate."}),
+            },
         }
 
-    def load_clip(self, clip_name, family, repack_for_mmq=True):
+    def load_clip(self, clip_name, family, repack_for_mmq=True, projector_name="", connector_name=""):
         from .loader import load_gguf_text_encoder
 
         clip, report = load_gguf_text_encoder(
-            [_gguf_path(_GGUF_CLIP, clip_name)],
+            [_gguf_path(_GGUF_CLIP, name) for name in (clip_name, projector_name, connector_name) if name],
             family,
             repack=repack_for_mmq,
             embedding_directory=folder_paths.get_folder_paths("embeddings"),
@@ -343,8 +371,8 @@ class FusionRTApplyOps:
     @classmethod
     def INPUT_TYPES(cls):
         return {
-            "required": {"model": ("MODEL",)},
-            "optional": {"strict": ("BOOLEAN", {"default": False})},
+            "required": {"model": ("MODEL", {"tooltip": "Connect a model loaded by ComfyUI-GGUF or FusionRT GGUF Loader."})},
+            "optional": {"strict": ("BOOLEAN", {"default": False, "tooltip": "Raise an error if packed acceleration cannot be scheduled. Otherwise keep the original operations."})},
         }
 
     def apply_ops(self, model, strict=False):
@@ -366,11 +394,14 @@ class FusionRTLoRABypass:
         strength = {"default": 1.0, "min": -100.0, "max": 100.0, "step": 0.01}
         return {
             "required": {
-                "model": ("MODEL",),
-                "lora_name": (folder_paths.get_filename_list("loras"),),
-                "strength_model": ("FLOAT", strength),
+                "model": ("MODEL", {"tooltip": "Connect the diffusion model to adapt."}),
+                "lora_name": (folder_paths.get_filename_list("loras"), {"tooltip": "Choose a LoRA compatible with the model and optional text encoder."}),
+                "strength_model": ("FLOAT", {**strength, "tooltip": "Scale the LoRA on the diffusion model. Set to zero to skip it."}),
             },
-            "optional": {"clip": ("CLIP",), "strength_clip": ("FLOAT", strength.copy())},
+            "optional": {
+                "clip": ("CLIP", {"tooltip": "Connect a text encoder if the LoRA also adapts it."}),
+                "strength_clip": ("FLOAT", {**strength, "tooltip": "Scale the LoRA on the connected text encoder. Set to zero to skip it."}),
+            },
         }
 
     def load_lora(self, model, lora_name, strength_model, clip=None, strength_clip=1.0):
@@ -390,13 +421,12 @@ class FusionRTApplySolVAE:
 
     @classmethod
     def INPUT_TYPES(cls):
-        return {"required": {"vae": ("VAE",)}}
+        return {"required": {"vae": ("VAE", {"tooltip": "Connect a native Sol-H3 VAE. Native attention is used when no compatible FusionRT kernel is registered."})}}
 
     def apply_vae(self, vae):
         from .vae_accel import apply_sol_vae_acceleration
 
-        vae, report = apply_sol_vae_acceleration(vae)
-        _LOG.info("Apply FusionRT Sol VAE: %s", report["reason"])
+        vae, _ = apply_sol_vae_acceleration(vae)
         return (vae,)
 
 

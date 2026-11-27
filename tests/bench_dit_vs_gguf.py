@@ -7,10 +7,12 @@ COMFYUI_GGUF_DIR select the installed ComfyUI and ComfyUI-GGUF source trees.
 import argparse
 import io
 import json
+import math
 import statistics
 import sys
 from contextlib import nullcontext, redirect_stdout
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -20,11 +22,11 @@ from torch.nn import functional as F
 
 if __package__:
     from .test_comfy_lifecycle import import_comfyui_gguf
-    from .test_numerics import REPACKS, add_comfyui_root, gguf_weight_fp32, packed_fixture, rel_l2_and_cos
+    from .test_numerics import REPACKS, add_comfyui_root, gguf_weight_fp32, packed_fixture
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from test_comfy_lifecycle import import_comfyui_gguf
-    from test_numerics import REPACKS, add_comfyui_root, gguf_weight_fp32, packed_fixture, rel_l2_and_cos
+    from test_numerics import REPACKS, add_comfyui_root, gguf_weight_fp32, packed_fixture
 
 
 @dataclass(frozen=True)
@@ -66,51 +68,58 @@ def load_baseline(root, require_gguf):
         return None
 
 
-def baseline_operation(addon, source, raw_gpu, x, n, k):
+def baseline_operation(addon, source, x, n, k):
     qtype = gguf.GGMLQuantizationType[source]
     if addon is None:
-        def numpy_baseline():
+        def numpy_baseline(raw_gpu):
             return F.linear(x, gguf_weight_fp32(raw_gpu.cpu(), source).to(device=x.device, dtype=x.dtype))
 
-        return "GGUF NumPy decode + cuBLAS", numpy_baseline
+        return "gguf_numpy", "Python GGUF NumPy decode + cuBLAS", numpy_baseline
 
     # These are the inputs read by ComfyUI-GGUF's real dequantize_tensor.
-    weight = SimpleNamespace(data=raw_gpu, shape=raw_gpu.shape, tensor_type=qtype,
-                             tensor_shape=(n, k), cpu=raw_gpu.cpu, device=raw_gpu.device)
-    route = "ComfyUI-GGUF CUDA decode + cuBLAS" if qtype in addon.dequantize_functions else (
-        "ComfyUI-GGUF NumPy fallback + cuBLAS"
-    )
+    cuda_decode = qtype in addon.dequantize_functions
+    backend = "cuda" if cuda_decode else "numpy"
+    route = "ComfyUI-GGUF CUDA decode + cuBLAS" if cuda_decode else "ComfyUI-GGUF NumPy fallback + cuBLAS"
 
-    def comfyui_gguf():
+    def comfyui_gguf(raw_gpu):
+        weight = SimpleNamespace(data=raw_gpu, shape=raw_gpu.shape, tensor_type=qtype,
+                                 tensor_shape=(n, k), cpu=raw_gpu.cpu, device=raw_gpu.device)
         return F.linear(x, addon.dequantize_tensor(weight, dtype=torch.bfloat16))
 
-    return route, comfyui_gguf
+    return f"comfyui_gguf_{backend}", route, comfyui_gguf
 
 
-def resident_bf16_weight(raw, source, device):
+def bf16_weight(raw, source):
     # Decode in row chunks so host-side unpacking temporaries stay bounded.
     rows = (gguf_weight_fp32(chunk, source).to(torch.bfloat16) for chunk in raw.split(256))
-    return torch.cat(list(rows)).to(device)
+    return torch.cat(list(rows))
 
 
 def check_outputs(operations):
-    dense_output = operations["pytorch"]()
-    output_shape = dense_output.shape
-    reference = dense_output[:32].clone()
-    del dense_output
-    if not torch.isfinite(reference).all().item():
-        raise RuntimeError("PyTorch BF16 reference produced nonfinite output")
+    reference = operations["pytorch"]()
     comparisons = {}
-    for name in ("fusionrt", "gguf"):
-        output = operations[name]()
-        if output.dtype != reference.dtype or output.device != reference.device or output.shape != output_shape:
+    for name, operation in operations.items():
+        if name == "pytorch":
+            continue
+        output = operation()
+        if output.dtype != reference.dtype or output.device != reference.device or output.shape != reference.shape:
             raise RuntimeError(f"{name} returned unexpected output metadata")
-        if not torch.isfinite(output).all().item():
-            raise RuntimeError(f"{name} produced nonfinite output")
-        error, cosine = rel_l2_and_cos(output[:32], reference)
-        if error >= 0.025 or cosine <= 0.995:
+        ref_sq = out_sq = diff_sq = dot = 0.0
+        for actual, expected in zip(output.split(64), reference.split(64)):
+            actual, expected = actual.double().flatten(), expected.double().flatten()
+            diff = actual - expected
+            ref_sq += torch.dot(expected, expected).item()
+            out_sq += torch.dot(actual, actual).item()
+            diff_sq += torch.dot(diff, diff).item()
+            dot += torch.dot(actual, expected).item()
+        if not all(map(math.isfinite, (ref_sq, out_sq, diff_sq, dot))):
+            raise RuntimeError(f"{name} or the BF16 reference produced nonfinite output")
+        ref_norm, out_norm = max(math.sqrt(ref_sq), 1e-8), max(math.sqrt(out_sq), 1e-8)
+        error, cosine = math.sqrt(diff_sq) / ref_norm, dot / (ref_norm * out_norm)
+        if not (math.isfinite(error) and math.isfinite(cosine) and error < 0.025 and cosine > 0.995):
             raise RuntimeError(f"{name} differs from BF16 reference (rel_l2={error:.6g}, cosine={cosine:.6g})")
         comparisons[name] = {"rel_l2": error, "cosine": cosine}
+        del output
     return comparisons
 
 
@@ -133,68 +142,74 @@ def measure(operations, device, warmup, repeats, flops):
             timings[name].append(start.elapsed_time(end))
 
     metrics = {}
-    for name, operation in operations.items():
-        # Use a fresh cache for each high-water measurement. Timing above uses
-        # the warmed allocator. All persistent inputs are outside these deltas.
-        torch.cuda.empty_cache()
-        baseline_allocated = torch.cuda.memory_allocated(device)
-        baseline_reserved = torch.cuda.memory_reserved(device)
-        torch.cuda.reset_peak_memory_stats(device)
-        output = operation()
-        torch.cuda.synchronize(device)
-        ms = statistics.median(timings[name])
-        metrics[name] = {
-            "median_ms": ms,
-            "effective_tflops": flops / (ms * 1e9),
-            "peak_allocated_delta_bytes": torch.cuda.max_memory_allocated(device) - baseline_allocated,
-            "peak_reserved_delta_bytes": torch.cuda.max_memory_reserved(device) - baseline_reserved,
-        }
-        del output
+    for name, samples in timings.items():
+        ms = statistics.median(samples)
+        if not math.isfinite(ms) or ms <= 0:
+            raise RuntimeError(f"{name} returned invalid CUDA event timing: {ms}")
+        metrics[name] = {"median_ms": ms, "effective_tflops": flops / (ms * 1e9)}
+    return metrics
+
+
+def measure_memory(operation, host_weight, device):
+    torch.cuda.empty_cache()
+    weight = host_weight.to(device)
+    torch.cuda.reset_peak_memory_stats(device)
+    output = operation(weight)
+    torch.cuda.synchronize(device)
+    metrics = {"weight_bytes": weight.nbytes, "peak_allocated_bytes": torch.cuda.max_memory_allocated(device),
+               "peak_reserved_bytes": torch.cuda.max_memory_reserved(device)}
+    del output
     return metrics
 
 
 def benchmark_case(case, format_name, bridge, addon, device, warmup, repeats):
     m, k, n = case.m, case.k, case.n
     raw, source, packed = packed_fixture(bridge, format_name, n, k)
-    raw_gpu = raw.to(device)
-    packed_gpu = raw_gpu if packed is raw else packed.to(device)
-    dense = resident_bf16_weight(raw, source, device)
+    dense = bf16_weight(raw, source)
     generator = torch.Generator(device=device).manual_seed(42)
     x = torch.randn((m, k), device=device, dtype=torch.bfloat16, generator=generator)
-    route, gguf_linear = baseline_operation(addon, source, raw_gpu, x, n, k)
-    operations = {
-        "fusionrt": lambda: bridge.quantized_linear(x, packed_gpu, None, n, format_name),
-        "gguf": gguf_linear,
-        "pytorch": lambda: F.linear(x, dense),
+    route_key, route, gguf_linear = baseline_operation(addon, source, x, n, k)
+    functions = {
+        "fusionrt": lambda weight: bridge.quantized_linear(x, weight, None, n, format_name),
+        route_key: gguf_linear,
+        "pytorch": lambda weight: F.linear(x, weight),
     }
+    weights = {"fusionrt": packed, route_key: raw, "pytorch": dense}
+    raw_gpu = raw.to(device)
+    operations = {name: partial(function, raw_gpu if weights[name] is raw else weights[name].to(device))
+                  for name, function in functions.items()}
     # The real add-on logs every NumPy fallback invocation. Label that route
     # in the result and keep its progress messages out of the timing table.
     quiet = redirect_stdout(io.StringIO()) if "NumPy fallback" in route else nullcontext()
     with quiet:
         comparisons = check_outputs(operations)
         metrics = measure(operations, device, warmup, repeats, 2 * m * k * n)
+        del operations, raw_gpu
+        for name, function in functions.items():
+            metrics[name].update(measure_memory(function, weights[name], device))
     return {
         "case": case.name, "model": case.model, "m": m, "k": k, "n": n,
         "fusionrt_format": format_name, "gguf_format": source, "baseline": route,
-        "dense_bf16_weight_bytes": 2 * n * k,
-        "speedup_vs_gguf": metrics["gguf"]["median_ms"] / metrics["fusionrt"]["median_ms"],
+        "baseline_route": route_key,
+        "speedup_vs_gguf": metrics[route_key]["median_ms"] / metrics["fusionrt"]["median_ms"],
         "accuracy_vs_pytorch": comparisons, "metrics": metrics,
     }
 
 
 def print_summary(rows):
-    print("| Case | M × K × N | FusionRT / GGUF format | Route | Median ms | Effective TFLOP/s | Peak allocated Δ MiB | Peak reserved Δ MiB | Speedup |")
-    print("|---|---:|---|---|---:|---:|---:|---:|---:|")
+    print("| Case | M × K × N | FusionRT / GGUF format | Route | Median ms | Effective TFLOP/s | Weight MiB | Peak allocated MiB | Peak reserved MiB | Speedup |")
+    print("|---|---:|---|---|---:|---:|---:|---:|---:|---:|")
     for row in rows:
         shape = f"{row['m']} × {row['k']} × {row['n']}"
         pair = f"{row['fusionrt_format']} / {row['gguf_format']}"
-        routes = {"fusionrt": "FusionRT packed", "gguf": row["baseline"], "pytorch": "PyTorch BF16 (resident dense)"}
+        routes = {"fusionrt": "FusionRT packed", row["baseline_route"]: row["baseline"],
+                  "pytorch": "PyTorch BF16 (resident dense)"}
         for name, metrics in row["metrics"].items():
             speedup = f"{row['speedup_vs_gguf']:.2f}×" if name == "fusionrt" else ""
             print(f"| {row['case']} | {shape} | {pair} | {routes[name]} | "
                   f"{metrics['median_ms']:.3f} | {metrics['effective_tflops']:.2f} | "
-                  f"{metrics['peak_allocated_delta_bytes'] / MIB:.2f} | "
-                  f"{metrics['peak_reserved_delta_bytes'] / MIB:.2f} | {speedup} |")
+                  f"{metrics['weight_bytes'] / MIB:.2f} | {metrics['peak_allocated_bytes'] / MIB:.2f} | "
+                  f"{metrics['peak_reserved_bytes'] / MIB:.2f} | {speedup} |")
 
 
 def main(argv=None):
@@ -211,13 +226,13 @@ def main(argv=None):
     root = add_comfyui_root()
     from fusionrt_comfy import ops_bridge
 
-    if not ops_bridge.is_available():
-        parser.error("the FusionRT CUDA extension is unavailable")
+    device = torch.device("cuda", torch.cuda.current_device())
+    if not ops_bridge.is_cuda_device_supported(device):
+        parser.error(ops_bridge.cuda_device_unsupported_reason(device))
     try:
         addon = load_baseline(root or Path(), args.require_comfyui_gguf)
     except FileNotFoundError as exc:
         parser.error(f"ComfyUI-GGUF dequant.py not found at {exc}")
-    device = torch.device("cuda", torch.cuda.current_device())
     cases = [case for case in CASES if case.name in args.case] if args.case else CASES[1:]
     rows, skipped = [], []
     torch.cuda.init()
@@ -236,6 +251,7 @@ def main(argv=None):
         print(f"Skipped {item['case']} {item['format']}: {item['reason']}", file=sys.stderr)
     if args.json:
         report = {"device": torch.cuda.get_device_name(device), "torch": torch.__version__,
+                  "memory": "PyTorch CUDA process peaks measured with one route's weights resident at a time.",
                   "warmup": args.warmup, "repeats": args.repeats, "results": rows, "skipped": skipped}
         args.json.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     return 0 if rows else 1

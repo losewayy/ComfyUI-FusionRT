@@ -17,17 +17,17 @@ from comfy import lora, lora_convert, model_detection, model_management, sd, uti
 from comfy.model_patcher import ModelPatcher, get_key_weight
 from comfy.weight_adapter.lora import LoRAAdapter
 
+from . import _extension_unavailable_message, ops_bridge
 from .ops_bridge import (
     FORMAT_IDS,
     FORMAT_SPECS,
     GGML_QTYPE_TO_FORMAT,
     dequantize_weight,
-    is_available,
     repack_weight_cpu,
     repacked_format,
     row_bytes_for,
 )
-from .quant import FusionRTOps, LoRABypassRecord, attach_lora_bypass, is_fusionrt_tensor, make_packed_tensor
+from .quant import FusionRTGGUFLayout, FusionRTOps, LoRABypassRecord, attach_lora_bypass, is_fusionrt_tensor, make_packed_tensor
 
 __all__ = [
     "MODEL_POLICIES",
@@ -183,7 +183,12 @@ def _format_geometry(qtype, name):
 
         ggml_type = GGMLQuantizationType(qtype)
         block_size, block_bytes = GGML_QUANT_SIZES[ggml_type]
-    except (ImportError, KeyError, ValueError) as exc:
+    except ImportError as exc:
+        raise RuntimeError(
+            f"GGUF tensor {name!r} uses qtype {qtype}, which requires the Python 'gguf' package. "
+            "Run 'python -m pip install gguf' with ComfyUI's Python, then restart ComfyUI."
+        ) from exc
+    except (KeyError, ValueError) as exc:
         raise ValueError(f"Unsupported GGUF qtype {qtype} for {name!r}.") from exc
     return ggml_type.name, block_size, block_bytes
 
@@ -353,12 +358,121 @@ def _require_host_diffusion(family):
         raise RuntimeError(f"Install a ComfyUI host with native {class_name} support to load this GGUF.")
 
 
+def _minimax_config(entries, family, overrides):
+    if not isinstance(overrides, dict):
+        raise ValueError("GGUF config.transformer must be an object.")
+
+    image = family == "minimax_h3_image"
+    steps = overrides.get("pdd_steps", 1)
+    if type(steps) is not int or steps <= 0:
+        raise ValueError("GGUF config.transformer.pdd_steps must be a positive integer.")
+    patch_size = overrides.get("patch_size", (1, 2, 2))
+    if (
+        not isinstance(patch_size, (tuple, list)) or len(patch_size) != 3
+        or any(type(dim) is not int or dim <= 0 for dim in patch_size)
+        or math.prod(patch_size) != 4
+    ):
+        raise ValueError("GGUF config.transformer.patch_size must have three positive dimensions with volume 4 for native MiniMax detection.")
+
+    streams = ("video",) if image else ("video", "audio")
+    for stream in streams:
+        key = f"final_layer.{stream}_out.weight"
+        divisor = steps * (math.prod(patch_size) if stream == "video" else 1)
+        shape = entries[key].shape
+        if len(shape) != 2 or shape[0] % divisor:
+            raise ValueError(
+                f"GGUF config.transformer.pdd_steps={steps} is incompatible with {key!r} "
+                f"shape {shape}. The output row count must be divisible by {divisor}."
+            )
+        project = f"{stream}_patch_proj.weight"
+        project_shape = entries[project].shape
+        if len(project_shape) != 2 or shape[0] != steps * project_shape[1]:
+            raise ValueError(
+                f"GGUF config.transformer.pdd_steps={steps} is incompatible with the "
+                f"output rows of {key!r} ({shape[0]}) and input channels of {project!r} ({project_shape})."
+            )
+
+    if image or "pdd_sigmas" in overrides:
+        sigmas = overrides.get("pdd_sigmas")
+        if (
+            not isinstance(sigmas, list) or len(sigmas) != steps + 1
+            or any(type(s) not in (int, float) or not 0 <= s <= 1 for s in sigmas)
+            or any(a <= b for a, b in zip(sigmas, sigmas[1:]))
+        ):
+            raise ValueError(f"GGUF config.transformer.pdd_sigmas must contain {steps + 1} strictly decreasing sigma values in [0, 1].")
+    if image and "audio_latents_dim" in overrides:
+        raise ValueError("GGUF config.transformer.audio_latents_dim is invalid for the image-only model.")
+
+    # Keep ComfyUI's shape inference, but exclude checkpoint overrides while deriving the expected geometry.
+    inferred = model_detection.detect_unet_config(
+        entries, "", metadata={"config": json.dumps({"transformer": {"pdd_steps": steps}})},
+    )
+    expected = {**inferred, "adaln_curve_grid": inferred.get("adaln_curve_grid")}
+    for field, value in expected.items():
+        if field in overrides and (type(overrides[field]) is not type(value) or overrides[field] != value):
+            raise ValueError(f"GGUF config.transformer.{field}={overrides[field]!r} disagrees with tensor headers ({value!r}).")
+
+    def check(field, key, shape):
+        if key in entries and entries[key].shape != shape:
+            raise ValueError(
+                f"GGUF config.transformer.{field} is inconsistent with {key!r}: "
+                f"expected shape {shape}, found {entries[key].shape}."
+            )
+
+    hidden = inferred["hidden_size"]
+    time_dim = inferred["time_embed_dim"]
+    inner = inferred["num_attention_heads"] * inferred["attention_head_dim"]
+    ffn = inferred["ffn_hidden_size"]
+    for stream in streams:
+        channels = inferred["latents_dim"] * 4 if stream == "video" else inferred["audio_latents_dim"]
+        field = "latents_dim" if stream == "video" else "audio_latents_dim"
+        check(field, f"{stream}_patch_proj.weight", (hidden, channels))
+        check(field, f"final_layer.{stream}_out.weight", (steps * channels, hidden))
+        check("pdd_steps", f"final_layer.{stream}_out.bias", (steps * channels,))
+    check("text_dim", "condition_proj.weight", (hidden, inferred["text_dim"]))
+    if "time_embed_hidden_size" in inferred:
+        check("time_embed_hidden_size", "time_embedder.proj_out.weight", (time_dim, inferred["time_embed_hidden_size"]))
+    check("time_embed_dim", "final_layer.adaln_proj.linear.weight", (2 * hidden, time_dim))
+
+    for prefix, field in (("blocks", "num_layers"), ("token_refiner.blocks", "token_refiner_num_layers")):
+        pattern = re.compile(re.escape(prefix) + r"\.(\d+)\.")
+        indices = {int(match[1]) for key in entries if (match := pattern.match(key))}
+        if len(indices) != inferred[field]:
+            raise ValueError(f"GGUF config.transformer.{field} requires consecutive layer indices starting at zero.")
+        for index in indices:
+            block = f"{prefix}.{index}"
+            for suffix, shape, geometry in (
+                ("attn.qkv_proj.weight", (3 * inner, hidden), "num_attention_heads"),
+                ("attn.out_proj.weight", (hidden, inner), "num_attention_heads"),
+                ("attn.q_norm.weight", (inferred["attention_head_dim"],), "attention_head_dim"),
+                ("attn.k_norm.weight", (inferred["attention_head_dim"],), "attention_head_dim"),
+                ("mlp.fc1.weight", (2 * ffn, hidden), "ffn_hidden_size"),
+                ("mlp.fc2.weight", (hidden, ffn), "ffn_hidden_size"),
+            ):
+                check(geometry, f"{block}.{suffix}", shape)
+            if prefix == "blocks":
+                check("time_embed_dim", f"{block}.adaln_proj.linear.weight", (18 * hidden, time_dim))
+                check("gate_compress", f"{block}.attn.to_gate_compress.weight", (inner, hidden))
+    return inferred | overrides
+
+
 def _repack_target(format_name, out_features, in_features, allow_q6_a):
     if format_name == "Q4_K" or (format_name == "Q6_K" and allow_q6_a):
         return repacked_format(format_name, out_features, in_features, allow_q6_a)
     if format_name in ("Q4_0", "Q8_0") and out_features >= 32 and in_features % 256 == 0:
         return repacked_format(format_name, out_features, in_features, allow_q6_a)
     return format_name
+
+
+def _require_extension_for_headers(tensors):
+    if ops_bridge.is_available():
+        return
+    for info in tensors:
+        if info.format_name in FORMAT_IDS:
+            raise RuntimeError(
+                f"GGUF tensor {info.name!r} ({info.format_name}) requires the packed-weight extension. "
+                + _extension_unavailable_message()
+            )
 
 
 def _decode_dense(raw, info, dtype):
@@ -369,13 +483,18 @@ def _decode_dense(raw, info, dtype):
     if output_bytes >= 128 * 1024**2 and output_bytes + peak_decode_bytes > model_management.get_free_memory(torch.device("cpu")):
         raise MemoryError(f"Dense conversion of {info.name!r} ({info.format_name}) needs {output_bytes:,} output bytes plus decode workspace.")
     raw = raw.view(rows, info.row_bytes)
-    use_bridge = info.format_name in FORMAT_IDS and is_available()
+    use_bridge = info.format_name in FORMAT_IDS
     if not use_bridge:
         try:
             from gguf import GGMLQuantizationType, dequantize
 
             qtype = GGMLQuantizationType(info.qtype)
-        except (ImportError, ValueError) as exc:
+        except ImportError as exc:
+            raise RuntimeError(
+                f"Dense decoding of {info.name!r} ({info.format_name}) requires the Python 'gguf' package. "
+                "Run 'python -m pip install gguf' with ComfyUI's Python, then restart ComfyUI."
+            ) from exc
+        except ValueError as exc:
             raise ValueError(
                 f"No dense decoder for {info.name!r} ({info.format_name}). Build FusionRT or use a checkpoint with native dense tensors."
             ) from exc
@@ -436,6 +555,16 @@ def _patch_key(key):
 
 
 class FusionRTModelPatcher(ModelPatcher):
+    def model_state_dict_for_saving(self, model=None, prefix=""):
+        target = self.model if model is None else model
+        for key, value in target.state_dict(keep_vars=True).items():
+            if getattr(value, "_layout_cls", None) == FusionRTGGUFLayout.__name__:
+                raise RuntimeError(
+                    f"Cannot save packed FusionRT tensor {prefix + key!r} to a safetensors checkpoint. "
+                    "Keep the original GGUF, or load a dense checkpoint before exporting to safetensors."
+                )
+        return super().model_state_dict_for_saving(model, prefix)
+
     def _guard_packed_patch(self, key):
         try:
             weight = utils.get_attr(self.model, key)
@@ -505,7 +634,7 @@ def _validate_loaded_linears(module, report, *, text_encoder=False):
             missing.append(f"{path}.bias")
         packed += int(is_fusionrt_tensor(linear.weight))
     if missing:
-        raise ValueError("Missing required GGUF parameters: " + ", ".join(missing[:8]))
+        raise ValueError("Missing required GGUF parameters: " + ", ".join(missing[:8]) + _text_aux_hint(missing))
     if packed != report.eligible:
         raise ValueError(f"Host installed {packed} of {report.eligible} packed GGUF linears. Check the checkpoint key schema.")
 
@@ -513,7 +642,16 @@ def _validate_loaded_linears(module, report, *, text_encoder=False):
 def _validate_required_keys(module, entries, optional=()):
     missing = sorted(module.state_dict().keys() - entries.keys() - set(optional))
     if missing:
-        raise ValueError("Missing required GGUF parameters or buffers: " + ", ".join(missing[:8]))
+        raise ValueError("Missing required GGUF parameters or buffers: " + ", ".join(missing[:8]) + _text_aux_hint(missing))
+
+
+def _text_aux_hint(keys):
+    hint = ""
+    if any("visual." in key for key in keys):
+        hint += " Select the matching vision GGUF in projector_name if its weights are separate."
+    if any("text_connector." in key for key in keys):
+        hint += " Select the matching P-H3 Image connector GGUF in connector_name if its weights are separate."
+    return hint
 
 
 def _reload_diffusion(path, repack, allow_q6_a, dtype, *, disable_dynamic=True):
@@ -534,14 +672,22 @@ def load_gguf_diffusion_model(
     with open(path, "rb") as file:
         reader = _GGUFReader(file)
         entries, family = _diffusion_entries(reader)
+        _require_extension_for_headers(entries.values())
         _require_host_diffusion(family)
         config = reader.metadata.get("config")
+        config_doc = {}
         if config is not None:
-            if not isinstance(config, str) or not isinstance(json.loads(config), dict):
+            if not isinstance(config, str):
+                raise ValueError("GGUF config metadata must be a JSON object.")
+            config_doc = json.loads(config)
+            if not isinstance(config_doc, dict):
                 raise ValueError("GGUF config metadata must be a JSON object.")
         metadata = {"config": config} if config is not None else {}
         try:
-            detected = model_detection.detect_unet_config(entries, "", metadata=metadata)
+            if family.startswith("minimax"):
+                detected = _minimax_config(entries, family, config_doc.get("transformer", {}))
+            else:
+                detected = model_detection.detect_unet_config(entries, "", metadata=metadata)
         except (AttributeError, IndexError, KeyError, TypeError, ZeroDivisionError) as exc:
             raise ValueError(f"Incomplete canonical {family} GGUF diffusion checkpoint: {exc}.") from exc
         if not detected or detected.get("image_model") != _DETECTOR_FAMILY[family]:
@@ -595,7 +741,7 @@ def _canonical_text_key(key, architecture, family):
             return f"model.layers.{match[1]}.{_GGUF_TEXT_BLOCK_KEYS[match[2]]}.{match[3]}"
         raise ValueError(f"Unrecognized Qwen3-VL GGUF key {key!r}.")
     if key.startswith(("v.", "mm.")):
-        raise ValueError(f"Unsupported vision GGUF key transform for {key!r}. Use a projector with canonical visual.* keys.")
+        raise ValueError(f"Unsupported vision GGUF key transform for {key!r}. Select a matching projector_name with canonical visual.* keys.")
     if key.startswith("model.language_model."):
         return "model." + key[len("model.language_model."):]
     if key.startswith("model.visual."):
@@ -654,7 +800,7 @@ def _text_layout(entries, family):
 
     def require(key, shape=None):
         if key not in entries:
-            raise ValueError(f"{family} GGUF text encoder requires {key!r}.")
+            raise ValueError(f"{family} GGUF text encoder requires {key!r}." + _text_aux_hint((key,)))
         if shape is not None and entries[key][1].shape != shape:
             raise ValueError(f"Invalid GGUF shape for {key!r}: expected {shape}, got {entries[key][1].shape}.")
 
@@ -709,17 +855,20 @@ def _text_layout(entries, family):
     return clip_type, expected_te, merged_qkv, merged_mlp
 
 
+class _Fused32BState(dict):
+    def __contains__(self, key):
+        # ComfyUI 7c78b56 detects the 32B variant by membership of a split key.
+        # Keep the alias out of iteration and the tensors passed to load_state_dict.
+        if key == "model.layers.49.self_attn.q_proj.weight":
+            return super().__contains__("model.layers.49.self_attn.qkv_proj.weight")
+        return super().__contains__(key)
+
+
 def _text_host_keys(state, expected_te, merged_qkv):
     if expected_te == "QWEN35_9B":
         return utils.state_dict_prefix_replace(state, {"model.": "model.language_model.", "visual.": "model.visual."})
     if expected_te == "QWEN3VL_32B":
-        if merged_qkv:
-            # Older host detectors use this name as a 32B indicator. The native
-            # transformer still loads its actual fused parameter via _model_config.
-            marker = "model.layers.49.self_attn.q_proj.weight"
-            if marker not in state:
-                state[marker] = state["model.layers.49.self_attn.qkv_proj.weight"]
-        return state
+        return _Fused32BState(state) if merged_qkv else state
     return utils.state_dict_prefix_replace(state, {"visual.": "model.visual."})
 
 
@@ -748,6 +897,7 @@ def load_gguf_text_encoder(
     with ExitStack() as stack:
         readers = [_GGUFReader(stack.enter_context(open(path, "rb"))) for path in paths]
         entries = _text_entries(readers, family)
+        _require_extension_for_headers(info for _, info in entries.values())
         clip_type, expected_te, merged_qkv, merged_mlp = _text_layout(entries, family)
         state = {}
         for reader in readers:
@@ -761,7 +911,7 @@ def load_gguf_text_encoder(
         raise ValueError(f"ComfyUI could not identify the GGUF as {expected_te}. Check encoder and vision weights.")
     options = {"custom_operations": FusionRTOps, "initial_device": torch.device("cpu")}
     if merged_qkv or merged_mlp:
-        options["_model_config"] = {"merged_qkv": merged_qkv, "merged_mlp": merged_mlp}
+        options[f"{expected_te.lower()}_model_config"] = {"merged_qkv": merged_qkv, "merged_mlp": merged_mlp}
     clip = sd.load_text_encoder_state_dicts(
         [state], embedding_directory=embedding_directory, clip_type=clip_type,
         model_options=options, disable_dynamic=True,
@@ -812,6 +962,9 @@ def _split_lora(patcher, loaded, strength):
     with patcher.use_ejected():
         keys = patcher.model.state_dict().keys()
         for key, patch in loaded.items():
+            if isinstance(patch, tuple) and len(patch) == 2 and patch[0] == "config":
+                dense[key] = patch
+                continue
             name = _patch_key(key)
             if name not in keys:
                 continue

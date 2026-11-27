@@ -82,6 +82,55 @@ def _require_extension():
     return _C
 
 
+def _cuda_device_index(device):
+    if isinstance(device, int):
+        device_index = device
+    else:
+        device = torch.device("cuda" if device is None else device)
+        if device.type != "cuda":
+            raise ValueError("FusionRT requires a CUDA device")
+        device_index = device.index
+    if not torch.cuda.is_available():
+        raise RuntimeError("CUDA is unavailable")
+    if device_index is None:
+        return torch.cuda.current_device()
+    if not 0 <= device_index <= 2**31 - 1:
+        raise ValueError("Invalid CUDA device index")
+    return device_index
+
+
+def _legacy_cuda_unsupported_reason(device_index):
+    major, minor = torch.cuda.get_device_capability(device_index)
+    return "" if (major, minor) >= (8, 0) else f"FusionRT MMQ kernels require sm_80+ (got sm_{major}{minor})"
+
+
+def is_cuda_device_supported(device=None) -> bool:
+    if _C is None:
+        return False
+    try:
+        device_index = _cuda_device_index(device)
+        check = getattr(_C, "is_cuda_device_supported", None)
+        return check(device_index) if check is not None else not _legacy_cuda_unsupported_reason(device_index)
+    except (AssertionError, IndexError, RuntimeError, TypeError, ValueError):
+        return False
+
+
+def cuda_device_unsupported_reason(device=None) -> str:
+    if _C is None:
+        return f"FusionRT extension unavailable: {_LOAD_ERROR}"
+    try:
+        device_index = _cuda_device_index(device)
+        explain = getattr(_C, "cuda_device_unsupported_reason", None)
+        if explain is not None:
+            return explain(device_index)
+        if not is_cuda_device_supported(device_index):
+            return (_legacy_cuda_unsupported_reason(device_index)
+                    or "FusionRT extension has no compatible CUDA image for this device")
+        return ""
+    except (AssertionError, IndexError, RuntimeError, TypeError, ValueError) as exc:
+        return str(exc)
+
+
 def supported_formats() -> dict[str, dict]:
     if _C is None:
         return {
@@ -133,14 +182,13 @@ def dequantize_weight(
 
 
 def nvfp4_device_supported(device: torch.device | str | int | None = None) -> bool:
-    if _C is None or not torch.cuda.is_available():
+    check = getattr(_C, "nvfp4_device_supported", None)
+    if check is None:
         return False
-    if isinstance(device, int):
-        return _C.nvfp4_device_supported(device)
-    device = torch.device("cuda" if device is None else device)
-    if device.type != "cuda":
+    try:
+        return check(_cuda_device_index(device))
+    except (RuntimeError, TypeError, ValueError):
         return False
-    return _C.nvfp4_device_supported(torch.cuda.current_device() if device.index is None else device.index)
 
 
 def nvfp4_swizzled_scale_bytes(rows: int, cols: int) -> int:

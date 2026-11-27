@@ -13,13 +13,64 @@
 #include "fusionrt/tensor.h"
 #include "fusionrt/weight_codec.h"
 
+#include <algorithm>
+#include <initializer_list>
 #include <limits>
 #include <optional>
+#include <string>
 
 namespace {
 
 namespace py = pybind11;
 using fusionrt::DType;
+
+std::string cuda_device_unsupported_reason(int device) {
+    if (device < 0) return "Invalid CUDA device index";
+    int count = 0;
+    const auto count_status = cudaGetDeviceCount(&count);
+    if (count_status != cudaSuccess) return std::string("Cannot enumerate CUDA devices: ") + cudaGetErrorString(count_status);
+    if (device >= count) return "Invalid CUDA device index";
+    cudaDeviceProp props{};
+    const auto status = cudaGetDeviceProperties(&props, device);
+    if (status != cudaSuccess) return std::string("Cannot query CUDA device: ") + cudaGetErrorString(status);
+    const int sm = props.major * 10 + props.minor;
+    if (sm < 80) return "FusionRT MMQ kernels require sm_80+ (got sm_" + std::to_string(sm) + ")";
+
+    const std::initializer_list<int> cubins = FUSIONRT_CUDA_REAL_SMS;
+    const std::initializer_list<int> ptx = FUSIONRT_CUDA_PTX_SMS;
+    if (std::find(cubins.begin(), cubins.end(), sm) == cubins.end() &&
+        std::none_of(ptx.begin(), ptx.end(), [sm](int target) { return target <= sm; })) {
+        return "FusionRT extension contains no CUDA image for sm_" + std::to_string(sm) +
+               ". Rebuild with FUSIONRT_CUDA_ARCHITECTURES covering this device.";
+    }
+    return {};
+}
+
+bool is_cuda_device_supported(int device) {
+    return cuda_device_unsupported_reason(device).empty();
+}
+
+void require_nvfp4_build() {
+#if defined(FUSIONRT_HAS_NVFP4) && !FUSIONRT_HAS_NVFP4
+    TORCH_CHECK(false, "FusionRT was built without NVFP4 support. Rebuild with CUDA Toolkit 12.8 or newer.");
+#endif
+}
+
+bool nvfp4_device_supported(int device) {
+#if defined(FUSIONRT_HAS_NVFP4) && !FUSIONRT_HAS_NVFP4
+    return false;
+#else
+    return is_cuda_device_supported(device) && fusionrt::cuda_ops::nvfp4_device_supported(device);
+#endif
+}
+
+void require_nvfp4_device(int device) {
+    require_nvfp4_build();
+    const auto reason = cuda_device_unsupported_reason(device);
+    TORCH_CHECK(reason.empty(), reason);
+    TORCH_CHECK(fusionrt::cuda_ops::nvfp4_device_supported(device),
+                "NVFP4 requires sm_120+ and a FusionRT build and CUDA runtime with FP4-capable cuBLASLt");
+}
 
 struct FormatInfo {
     DType dtype;
@@ -95,7 +146,7 @@ at::Tensor quantized_linear(const at::Tensor& x, const at::Tensor& packed_weight
     const int k = checked_features(x.size(-1), "in_features");
     const int n = checked_features(out_features, "out_features");
     // FusionRT uses int arithmetic when rounding N up to a 128-column CUDA tile.
-    TORCH_CHECK(n <= std::numeric_limits<int>::max() - 127, "out_features exceeds the CUDA tile limit");
+    TORCH_CHECK(n <= std::numeric_limits<int32_t>::max() - 128, "out_features exceeds the CUDA tile limit");
     const int64_t rows = x.numel() / k;
     TORCH_CHECK(rows <= std::numeric_limits<int>::max(), "Flattened x row count must fit in an int");
 
@@ -112,6 +163,8 @@ at::Tensor quantized_linear(const at::Tensor& x, const at::Tensor& packed_weight
     }
 
     const c10::cuda::CUDAGuard guard(x.device());
+    const auto reason = cuda_device_unsupported_reason(x.device().index());
+    TORCH_CHECK(reason.empty(), reason);
     auto shape = x.sizes().vec();
     shape.back() = n;
     auto y = at::empty(shape, x.options());
@@ -148,6 +201,7 @@ int nvfp4_dim(int64_t size, const char* name) {
 }
 
 int64_t nvfp4_swizzled_scale_bytes(int64_t rows, int64_t cols) {
+    require_nvfp4_build();
     return fusionrt::cuda_ops::nvfp4_swizzled_scale_bytes(nvfp4_dim(rows, "rows"), nvfp4_dim(cols, "cols"));
 }
 
@@ -172,6 +226,7 @@ std::pair<at::Tensor, at::Tensor> nvfp4_quantize_2d(const at::Tensor& x, float g
     const auto dtype = activation_dtype(x.scalar_type(), "x");
     const int rows = nvfp4_dim(x.size(0), "rows");
     const int cols = nvfp4_dim(x.size(1), "cols");
+    require_nvfp4_device(x.device().index());
     const auto scale_bytes = nvfp4_swizzled_scale_bytes(rows, cols);
     const c10::cuda::CUDAGuard guard(x.device());
     const auto options = x.options().dtype(at::kByte);
@@ -194,6 +249,7 @@ at::Tensor nvfp4_swizzle_scales(const at::Tensor& linear_scales) {
     check_nvfp4_scales(linear_scales, linear_scales.device());
     const int rows = nvfp4_dim(linear_scales.size(0), "rows");
     const int cols = nvfp4_dim(16LL * nvfp4_dim(linear_scales.size(1), "scale columns"), "cols");
+    require_nvfp4_device(linear_scales.device().index());
     const auto scale_bytes = nvfp4_swizzled_scale_bytes(rows, cols);
     const c10::cuda::CUDAGuard guard(linear_scales.device());
     auto swizzled = at::empty({scale_bytes}, linear_scales.options().dtype(at::kByte));
@@ -212,6 +268,7 @@ at::Tensor nvfp4_dequantize_2d(const at::Tensor& qdata, const at::Tensor& swizzl
     const int rows = nvfp4_dim(qdata.size(0), "rows");
     const int cols = nvfp4_dim(2LL * nvfp4_dim(qdata.size(1), "packed columns"), "cols");
     check_packed(qdata, rows, cols / 2);
+    require_nvfp4_device(qdata.device().index());
     check_swizzled_scales(swizzled_scales, qdata.device(), rows, cols);
     const auto output_dtype = activation_dtype(dtype, "output");
     const c10::cuda::CUDAGuard guard(qdata.device());
@@ -242,6 +299,7 @@ at::Tensor nvfp4_linear(const at::Tensor& x, const at::Tensor& w_qdata, const at
                 "NVFP4 weights must be a matrix [out_features, in_features / 2] on x.device");
     const int n = nvfp4_dim(w_qdata.size(0), "out_features");
     check_packed(w_qdata, n, k / 2);
+    require_nvfp4_device(x.device().index());
     check_swizzled_scales(w_scales_swizzled, x.device(), n, k);
     TORCH_CHECK(aligned16(w_qdata) && aligned16(w_scales_swizzled), "NVFP4 weights and scales must be 16-byte aligned");
 
@@ -395,7 +453,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("dequantize_weight", &dequantize_weight, "packed_u8"_a, "format_id"_a, "out_features"_a,
           "in_features"_a, "out_dtype"_a, py::call_guard<py::gil_scoped_release>());
     m.def("supported_format_table", &supported_format_table);
-    m.def("nvfp4_device_supported", &fusionrt::cuda_ops::nvfp4_device_supported, "device"_a = 0);
+    m.def("is_cuda_device_supported", &is_cuda_device_supported, "device_index"_a);
+    m.def("cuda_device_unsupported_reason", &cuda_device_unsupported_reason, "device_index"_a);
+    m.def("nvfp4_device_supported", &nvfp4_device_supported, "device"_a = 0);
     m.def("nvfp4_swizzled_scale_bytes", &nvfp4_swizzled_scale_bytes, "rows"_a, "cols"_a);
     m.def("nvfp4_quantize_2d", &nvfp4_quantize_2d, "x"_a, "global_scale"_a,
           py::call_guard<py::gil_scoped_release>());

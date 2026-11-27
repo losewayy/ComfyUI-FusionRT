@@ -141,7 +141,7 @@ def _can_run_packed(input, weight):
         and input.numel() // weight.shape[1] <= _MAX_CUDA_IN
         and weight._qdata.data_ptr() % 16 == 0
         and weight.params.storage_format in ops_bridge.FORMAT_IDS
-        and ops_bridge.is_available()
+        and ops_bridge.is_cuda_device_supported(input.device)
     )
 
 
@@ -335,7 +335,7 @@ class FusionRTLoRABypassManager:
             tensor_class = nodes._ggml_tensor_class(module)
             if (
                 tensor_class is None
-                or not patcher.get_injections(nodes._APPLY_KEY)
+                or not nodes._get_apply_injection(patcher)
                 or not nodes._raw_ggml_weight(module, tensor_class, ops_bridge, ops_bridge.supported_formats())
                 or not nodes._dense_bias(module)[0]
                 or nodes._has_ggml_patches(patcher, path, module)
@@ -384,6 +384,27 @@ class FusionRTLoRABypassManager:
         self._restore(self._active.pop(patcher.model, ()))
 
 
+def _bypass_injection(manager, apply):
+    if apply is None:
+        return PatcherInjection(manager.inject, manager.eject)
+
+    def inject(patcher):
+        apply.inject(patcher)
+        try:
+            manager.inject(patcher)
+        except BaseException:
+            apply.eject(patcher)
+            raise
+
+    def eject(patcher):
+        try:
+            manager.eject(patcher)
+        finally:
+            apply.eject(patcher)
+
+    return PatcherInjection(inject, eject)
+
+
 def attach_lora_bypass(model, records):
     """Clone a patcher and append packed Linear LoRAs keyed by module path."""
     if model.is_dynamic():
@@ -405,9 +426,15 @@ def attach_lora_bypass(model, records):
             stack[path] = stack.get(path, ()) + tuple(staged)
         clone = model.clone()
         if records:
+            from .nodes import _APPLY_KEY, _get_apply_injection
+
             manager = FusionRTLoRABypassManager(stack)
+            apply = _get_apply_injection(clone)
+            if apply is not None:
+                clone.set_attachments(_APPLY_KEY, apply)
+                clone.remove_injections(_APPLY_KEY)
             if previous is not None:
                 clone.remove_injections(previous.injection_key)
             clone.set_attachments(_LORA_ATTACHMENT, manager)
-            clone.set_injections(manager.injection_key, [PatcherInjection(manager.inject, manager.eject)])
+            clone.set_injections(manager.injection_key, [_bypass_injection(manager, apply)])
     return clone

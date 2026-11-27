@@ -1,3 +1,4 @@
+import logging
 from dataclasses import dataclass
 from typing import Callable
 
@@ -13,6 +14,7 @@ _CONVROT_KEY = "fusionrt_sol_vae.convrot"
 _HEADS = 32
 _HEAD_DIM = 64
 _WIDTH = _HEADS * _HEAD_DIM
+_LOG = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -202,6 +204,17 @@ def apply_sol_vae_acceleration(vae, *, allow_convrot_override: bool = False) -> 
     if not report["host_supported"] or not report["is_sol_vae"] or not report["eligible_modules"]:
         raise RuntimeError(f"Apply FusionRT Sol VAE: {report['reason']}")
 
+    if _attention_kernels and report["has_convrot_int8"] and not allow_convrot_override:
+        report["reason"] = "ConvRot INT8 is protected. Using native Sol attention."
+        _LOG.info("Apply FusionRT Sol VAE: %s", report["reason"])
+        return vae, report
+    if not _attention_kernels or (
+        report["has_convrot_int8"] and not any(candidate.supports_convrot for candidate in _attention_kernels.values())
+    ):
+        report["reason"] = "No compatible FusionRT Sol attention kernel is registered. Using native Sol attention."
+        _LOG.info("Apply FusionRT Sol VAE: %s", report["reason"])
+        return vae, report
+
     clone = vae.clone()
     patcher = getattr(clone, "patcher", None)
     if (
@@ -221,6 +234,7 @@ def apply_sol_vae_acceleration(vae, *, allow_convrot_override: bool = False) -> 
         patcher.is_injected = False
 
     report["reason"] += " Native attention remains the fallback for all windows without a compatible registered kernel."
+    _LOG.info("Apply FusionRT Sol VAE: %s", report["reason"])
     return clone, report
 
 

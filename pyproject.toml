@@ -1,12 +1,14 @@
 [build-system]
-requires = ["setuptools>=64", "torch"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "ComfyUI-FusionRT"
 version = "0.1.0"
 description = "FusionRT packed-weight operators for ComfyUI"
-requires-python = ">=3.10"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.12"
 dependencies = ["torch"]
 
 [tool.setuptools.packages.find]

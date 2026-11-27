@@ -1,9 +1,12 @@
 """Exercise packed weights through the installed ComfyUI patcher and casts."""
 
 import importlib
+import json
 import os
 import sys
+import tempfile
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest import mock
@@ -33,6 +36,19 @@ def import_comfyui_gguf(module, comfy_root):
     return importlib.import_module(f"{package}.{module}")
 
 
+def comfy_test_root():
+    root = numerics.add_comfyui_root()
+    if root is not None:
+        return root
+    spec = importlib.util.find_spec("comfy")
+    if spec is not None:
+        for location in spec.submodule_search_locations or ():
+            path = Path(location)
+            if (path / "model_patcher.py").is_file():
+                return path.parent
+    return None
+
+
 class SyntheticDiT(nn.Module):
     def __init__(self, linear):
         super().__init__()
@@ -46,9 +62,9 @@ class SyntheticDiT(nn.Module):
 class ComfyTestCase(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.comfy_root = numerics.add_comfyui_root()
+        cls.comfy_root = comfy_test_root()
         if cls.comfy_root is None:
-            raise unittest.SkipTest("Set COMFYUI_DIR to a ComfyUI checkout")
+            raise unittest.SkipTest("Put the ComfyUI checkout on PYTHONPATH or set COMFYUI_DIR")
         from comfy import lora, model_management, ops
         from comfy.model_patcher import ModelPatcher
         from fusionrt_comfy import ops_bridge, quant
@@ -140,6 +156,199 @@ class PackedWrapperTests(ComfyTestCase):
         self.assertFalse(patcher.patches)
         self.assertFalse(patcher.injections)
 
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required for the device gate")
+    def test_unsupported_cuda_device_uses_native_dense_fallback(self):
+        model, raw, bias = self.make_dit()
+        x = numerics.make_activations((2, 3, 256), torch.float32, torch.device("cuda"))
+        expected_a = numerics.gguf_weight_fp32(raw["proj_in.weight"], "Q6_K").to(x.device)
+        expected_b = numerics.gguf_weight_fp32(raw["proj_out.weight"], "Q6_K").to(x.device)
+        expected = F.linear(x, expected_a, bias.to(x.device)) + F.linear(x, expected_b)
+        with (
+            mock.patch.object(self.bridge, "is_cuda_device_supported", return_value=False) as supported,
+            mock.patch.object(self.bridge, "quantized_linear", side_effect=AssertionError("packed dispatch")),
+        ):
+            torch.testing.assert_close(model(x), expected)
+        supported.assert_called_with(x.device)
+        self.assert_packed(model, raw, self.cpu)
+
+
+class LoaderRegressionTests(ComfyTestCase):
+    def test_clip_node_passes_optional_projector_and_connector(self):
+        from fusionrt_comfy import loader, nodes
+
+        node = nodes.FusionRTGGUFCLIPLoader()
+        clip = object()
+        with (
+            mock.patch.object(nodes.folder_paths, "get_filename_list", return_value=["encoder.gguf", "aux.gguf"]),
+            mock.patch.object(nodes, "_gguf_path", side_effect=lambda _, name: name),
+            mock.patch.object(loader, "load_gguf_text_encoder", return_value=(clip, loader.LoadReport())) as load,
+        ):
+            for name in ("projector_name", "connector_name"):
+                choices, options = node.INPUT_TYPES()["optional"][name]
+                self.assertEqual(choices, ["", "encoder.gguf", "aux.gguf"])
+                self.assertEqual(options["default"], "")
+            self.assertEqual(node.load_clip("encoder.gguf", "minimax", connector_name="aux.gguf"), (clip,))
+            self.assertEqual(load.call_args.args, (["encoder.gguf", "aux.gguf"], "minimax"))
+            node.load_clip("encoder.gguf", "minimax", projector_name="vision.gguf", connector_name="aux.gguf")
+            self.assertEqual(load.call_args.args, (["encoder.gguf", "vision.gguf", "aux.gguf"], "minimax"))
+
+    def test_fused_and_split_qwen3vl_load_through_host_clip_loader(self):
+        from comfy import memory_management
+        from comfy.text_encoders import minimax, qwen3vl, qwen_image21
+        from fusionrt_comfy import loader
+
+        cases = (
+            ("qwen_image", "qwen3vl_8b", qwen3vl.Qwen3VL, qwen_image21, "QwenImage21Tokenizer"),
+            ("minimax", "qwen3vl_32b", minimax.MiniMaxQwen3VL, minimax, "MiniMaxH3Tokenizer"),
+            ("minimax", "qwen3vl_4b", minimax.PH3ImageQwen3VL, minimax, "PH3ImageTokenizer"),
+        )
+        meta = torch.device("meta")
+        host_load = loader.sd.load_text_encoder_state_dicts
+
+        def load_on_meta(state_dicts, *, model_options, **kwargs):
+            return host_load(state_dicts, model_options={
+                **model_options, "initial_device": meta, "load_device": self.cpu, "offload_device": self.cpu,
+            }, **kwargs)
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "encoder.gguf"
+            path.touch()
+            for family, model_name, transformer_type, tokenizer_module, tokenizer_name in cases:
+                for fused in (False, True):
+                    with self.subTest(model=model_name, fused=fused), ExitStack() as stack:
+                        stack.enter_context(mock.patch.object(memory_management, "aimdo_enabled", False))
+                        config = {"merged_qkv": fused, "merged_mlp": fused}
+                        source = transformer_type(config, torch.float32, meta, self.ops.manual_cast).state_dict()
+                        reader = SimpleNamespace(metadata={}, tensors=[
+                            SimpleNamespace(name=key, shape=tuple(value.shape), format_name="F32")
+                            for key, value in source.items()
+                        ])
+                        stack.enter_context(mock.patch.object(loader, "_GGUFReader", return_value=reader))
+                        stack.enter_context(mock.patch.object(loader, "_materialize", return_value=dict(source)))
+                        stack.enter_context(mock.patch.object(tokenizer_module, tokenizer_name))
+                        clip_load = stack.enter_context(mock.patch.object(loader.sd, "load_text_encoder_state_dicts",
+                                                                          side_effect=load_on_meta))
+                        clip, _ = loader.load_gguf_text_encoder([path], family)
+                        self.assertIsInstance(clip.patcher, loader.FusionRTModelPatcher)
+                        self.assertTrue(clip.patcher.is_clip)
+                        self.assertEqual(clip.cond_stage_model.clip, model_name)
+                        actual = getattr(clip.cond_stage_model, model_name).transformer
+                        self.assertEqual(actual.model.layers[0].self_attn.merged_qkv, fused)
+                        self.assertEqual(actual.model.layers[0].mlp.merged_mlp, fused)
+                        self.assertEqual(actual.state_dict().keys(), source.keys())
+                        if fused and model_name == "qwen3vl_32b":
+                            host_state = clip_load.call_args.args[0][0]
+                            self.assertNotIn("model.layers.49.self_attn.q_proj.weight", host_state.keys())
+
+    def test_missing_extension_rejects_raw_q6_k_before_reading_payloads(self):
+        from fusionrt_comfy import loader
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            mock.patch.object(self.bridge, "_C", None),
+            mock.patch.object(self.bridge, "_LOAD_ERROR", "test DLL import failure\nextra detail"),
+            mock.patch.object(loader._GGUFReader, "read_tensor", side_effect=AssertionError("read GGUF payload")) as read_tensor,
+        ):
+            for key, load in (
+                ("txt_in.in_layer.weight", lambda path: loader.load_gguf_diffusion_model(path, allow_q6_a=False)),
+                ("model.layers.0.self_attn.q_proj.weight",
+                 lambda path: loader.load_gguf_text_encoder([path], "qwen_image", allow_q6_a=False)),
+            ):
+                with self.subTest(key=key):
+                    path = Path(directory) / "weights.gguf"
+                    writer = gguf.GGUFWriter(path, "wave4_test")
+                    # A dense prefix must not be read before the missing extension is reported.
+                    writer.add_tensor("model.embed_tokens.weight" if key.startswith("model.") else "txt_in.text_norm.weight",
+                                      torch.ones((1, 256)).numpy())
+                    raw = numerics.make_raw_weight("Q6_K", 2, 256)
+                    writer.add_tensor(key, raw.numpy(), raw_dtype=gguf.GGMLQuantizationType.Q6_K)
+                    writer.write_header_to_file()
+                    writer.write_kv_data_to_file()
+                    writer.write_tensors_to_file()
+                    writer.close()
+                    with self.assertRaisesRegex(RuntimeError, r"Q6_K.*test DLL import failure.*setup\.py build_ext --inplace.*restart ComfyUI"):
+                        load(path)
+                    path.unlink()
+            read_tensor.assert_not_called()
+
+    def test_minimax_rejects_metadata_before_reading_payloads(self):
+        from fusionrt_comfy import loader
+
+        shapes = {
+            "video_patch_proj.weight": (8, 4),
+            "condition_proj.weight": (8, 8),
+            "final_layer.video_out.weight": (8, 8),
+            "blocks.0.attn.q_norm.weight": (4,),
+            "blocks.0.attn.qkv_proj.weight": (24, 8),
+            "blocks.0.mlp.fc1.weight": (16, 8),
+            "time_embedder.proj_in.weight": (8, 4),
+            "time_embedder.proj_out.weight": (4, 8),
+            "rope.inv_freq": (2,),
+        }
+        valid = {"pdd_steps": 2, "pdd_sigmas": [1.0, 0.3, 0.0]}
+        cases = (
+            ({"pdd_steps": 2}, "pdd_sigmas"),
+            (dict(valid, pdd_steps=0), "pdd_steps"),
+            (dict(valid, pdd_steps=3), "pdd_steps"),
+            (dict(valid, pdd_steps=1, pdd_sigmas=[1.0, 0.0]), "pdd_steps"),
+            (dict(valid, hidden_size=99), "hidden_size"),
+            (dict(valid, num_layers=2), "num_layers"),
+            (dict(valid, token_refiner_num_layers=1), "token_refiner_num_layers"),
+            (dict(valid, text_dim=7), "text_dim"),
+        )
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(
+            loader._GGUFReader, "read_tensor", side_effect=AssertionError("read GGUF payload")
+        ) as read_tensor:
+            path = Path(directory) / "model.gguf"
+            for config, field in cases:
+                with self.subTest(field=field, config=config):
+                    writer = gguf.GGUFWriter(path, "wave4_test")
+                    writer.add_string("config", json.dumps({"transformer": config}))
+                    for key, shape in shapes.items():
+                        writer.add_tensor(key, torch.zeros(shape).numpy())
+                    writer.write_header_to_file()
+                    writer.write_kv_data_to_file()
+                    writer.write_tensors_to_file()
+                    writer.close()
+                    with self.assertRaisesRegex(ValueError, rf"config\.transformer\.{field}"):
+                        loader.load_gguf_diffusion_model(path)
+                    path.unlink()
+            read_tensor.assert_not_called()
+        entries = {key: SimpleNamespace(shape=shape) for key, shape in shapes.items()}
+        self.assertEqual(loader._minimax_config(entries, "minimax_h3_image", valid)["latents_dim"], 1)
+
+    def test_lora_attention_config_is_counted_and_applied_by_host(self):
+        from comfy.ldm.modules import attention
+        from fusionrt_comfy import loader
+
+        root = nn.Module()
+        root.diffusion_model = nn.Module()
+        original = attention.ComfyAttention()
+        root.diffusion_model.attn = original
+        root.model_config = SimpleNamespace(unet_config={})
+        patcher = loader.FusionRTModelPatcher(root, self.cpu, self.cpu)
+        config = {"attention": "comfy_kitchen_sol", "tau": 0.75}
+        payload = torch.tensor(list(json.dumps(config).encode()), dtype=torch.uint8)
+        self.assertNotIn("diffusion_model.attn.config", root.state_dict())
+        with (
+            mock.patch.object(loader.utils, "load_torch_file", return_value={
+                "diffusion_model.attn.config": payload,
+                "diffusion_model.missing.config": payload,
+            }),
+            mock.patch.object(attention.comfy_kitchen, "sol_attn_is_available", return_value=True),
+        ):
+            clone, _, report = loader.apply_lora_bypass_to_model(patcher, "adapter.safetensors", 1.0)
+        self.assertEqual((report["model_dense"], report["unmatched"]), (1, 1))
+        self.assertFalse(clone.patches)
+        self.assertIs(root.diffusion_model.attn, original)
+        try:
+            clone.patch_model(load_weights=False)
+            self.assertEqual(root.diffusion_model.attn.config, config)
+            self.assertEqual(root.diffusion_model.attn.method, "comfy_kitchen_sol")
+        finally:
+            clone.unpatch_model()
+        self.assertIs(root.diffusion_model.attn, original)
+
 
 class CudaLifecycleTests(ComfyTestCase):
     @classmethod
@@ -170,6 +379,52 @@ class CudaLifecycleTests(ComfyTestCase):
     def exact_x(self):
         # Integer Q8 codes times powers of two give zero activation quantization error.
         return numerics.q8_1_reference(numerics.make_activations((2, 8, 256), torch.float32, self.device))
+
+    def make_legacy_linear(self, k=256, name="Q6_K"):
+        try:
+            ggml = import_comfyui_gguf("ops", self.comfy_root)
+        except FileNotFoundError:
+            self.skipTest("Install ComfyUI-GGUF or set COMFYUI_GGUF_DIR to run legacy tests")
+        layer = ggml.GGMLOps.Linear(k, 33, bias=False)
+        raw = (torch.linspace(-0.5, 0.5, 33 * k).reshape(33, k).to(torch.bfloat16).view(torch.uint8)
+               if name == "BF16" else numerics.make_raw_weight(name, 33, k))
+        layer.weight = nn.Parameter(ggml.GGMLTensor(
+            raw, tensor_type=gguf.GGMLQuantizationType[name],
+            tensor_shape=torch.Size((33, k)), patches=[],
+        ), requires_grad=False)
+        return layer
+
+    def test_packed_model_and_clip_saving_rejected_on_cpu_and_cuda(self):
+        from comfy.sd import CLIP
+        from fusionrt_comfy.loader import FusionRTModelPatcher
+
+        dit, _, _ = self.make_dit()
+        root = nn.Module()
+        root.diffusion_model = dit
+        model = self.make_patcher(root)
+        clip = CLIP(no_init=True)
+        encoder, _, _ = self.make_dit()
+        clip.cond_stage_model = encoder
+        clip.patcher = FusionRTModelPatcher(encoder, self.device, self.cpu)
+        clip.patcher.is_clip = True
+        self.addCleanup(clip.patcher.unpatch_model, self.cpu)
+        target = "proj_in.weight"
+        for device in (self.device, self.cpu):
+            with self.subTest(device=device):
+                root.to(device)
+                encoder.to(device)
+                self.assertIs(type(root.state_dict()["diffusion_model." + target]), self.quant.FusionRTGGUFTensor)
+                self.assertIs(type(encoder.state_dict()[target]), self.quant.FusionRTGGUFTensor)
+                with self.assertRaisesRegex(RuntimeError, r"diffusion_model\.proj_in\.weight.*safetensors.*GGUF"):
+                    model.model_state_dict_for_saving(dit, "diffusion_model.")
+                with self.assertRaisesRegex(RuntimeError, r"proj_in\.weight.*safetensors.*GGUF"):
+                    clip.state_dict_for_saving()
+
+        buffer_module = nn.Module()
+        buffer_module.register_buffer("packed", dit.proj_in.weight.detach())
+        with self.assertRaisesRegex(RuntimeError, r"packed.*safetensors"):
+            self.make_patcher(buffer_module).model_state_dict_for_saving()
+        self.assertTrue(self.quant.is_fusionrt_tensor(buffer_module.state_dict()["packed"]))
 
     def test_load_offload_cast_and_reload(self):
         model, raw, bias = self.make_dit()
@@ -336,19 +591,8 @@ class CudaLifecycleTests(ComfyTestCase):
     def test_apply_gguf_accelerates_and_restores_original_method(self):
         from fusionrt_comfy.nodes import apply_fusionrt_ops
 
-        try:
-            ggml = import_comfyui_gguf("ops", self.comfy_root)
-        except FileNotFoundError:
-            self.skipTest("Set COMFYUI_GGUF_DIR to the ComfyUI-GGUF add-on")
-
         def new_linear(k, name):
-            layer = ggml.GGMLOps.Linear(k, 33, bias=False)
-            raw = (torch.linspace(-0.5, 0.5, 33 * k).reshape(33, k).to(torch.bfloat16).view(torch.uint8)
-                   if name == "BF16" else numerics.make_raw_weight(name, 33, k))
-            layer.weight = nn.Parameter(ggml.GGMLTensor(
-                raw, tensor_type=gguf.GGMLQuantizationType[name],
-                tensor_shape=torch.Size((33, k)), patches=[],
-            ), requires_grad=False)
+            layer = self.make_legacy_linear(k, name)
             # Preserve the exact bound instance attribute through inject/eject.
             layer.forward_ggml_cast_weights = layer.forward_ggml_cast_weights
             return layer
@@ -411,6 +655,93 @@ class CudaLifecycleTests(ComfyTestCase):
                 self.assertIs(layer.forward_ggml_cast_weights, original[path])
                 torch.testing.assert_close(layer(x), expected[path], rtol=0, atol=0)
         torch.testing.assert_close(x, x_before, rtol=0, atol=0)
+
+    def test_legacy_apply_uses_packed_forward_with_fp16_accumulation(self):
+        from fusionrt_comfy.nodes import apply_fusionrt_ops
+
+        backend = torch.backends.cuda.matmul
+        self.addCleanup(setattr, backend, "allow_fp16_accumulation", backend.allow_fp16_accumulation)
+        backend.allow_fp16_accumulation = True
+        for prior_present in (False, True):
+            with self.subTest(prior_present=prior_present):
+                layer = self.make_legacy_linear()
+                if prior_present:
+                    layer.comfy_force_forward = None
+                model = nn.ModuleDict({"proj": layer})
+                branch, _ = apply_fusionrt_ops(self.make_patcher(model, fusionrt=False), strict=True)
+                x = torch.randn((2, 512), device=self.device, dtype=torch.float16) * 0.1
+                with (
+                    mock.patch.object(self.ops, "linear_input_act_", side_effect=AssertionError("inlined dense Linear")),
+                    mock.patch.object(self.bridge, "quantized_linear", wraps=self.bridge.quantized_linear) as packed,
+                ):
+                    self.assertTrue(self.ops._fp16_linear_wanted(x))
+                    branch.inject_model()
+                    try:
+                        self.assertIs(vars(layer)["comfy_force_forward"], True)
+                        out = self.ops.linear_input_act(layer, x, "swiglu")
+                        self.assertEqual(out.shape, (2, 33))
+                        packed.assert_called_once()
+                    finally:
+                        branch.eject_model()
+                self.assertEqual("comfy_force_forward" in vars(layer), prior_present)
+                if prior_present:
+                    self.assertIsNone(vars(layer)["comfy_force_forward"])
+                self.assertNotIn("forward_ggml_cast_weights", vars(layer))
+
+    def test_failed_apply_and_bypass_roll_back_together(self):
+        from fusionrt_comfy.nodes import apply_fusionrt_ops
+
+        first, last = self.make_legacy_linear(), self.make_legacy_linear()
+        original_method = first.forward_ggml_cast_weights
+        first.forward_ggml_cast_weights = original_method
+        first.comfy_force_forward = None
+        model = nn.ModuleDict({"first": first, "last": last})
+        base, _ = apply_fusionrt_ops(self.make_patcher(model, fusionrt=False), strict=True)
+        record = self.quant.LoRABypassRecord(torch.ones((1, 256)), torch.ones((33, 1)), 1.0)
+        branch = self.quant.attach_lora_bypass(base, {"first": [record], "last": [record]})
+        self.addCleanup(branch.unpatch_model, self.cpu)
+        pre_hook = last.register_forward_pre_hook(lambda _m, _args: None)
+        try:
+            with self.assertRaisesRegex(ValueError, "last.*forward override or hook"):
+                branch.patch_model(load_weights=False)
+        finally:
+            pre_hook.remove()
+        self.assertFalse(branch.is_injected)
+        self.assertEqual(len(branch.injections), 1)
+        self.assertIs(first.forward_ggml_cast_weights, original_method)
+        self.assertIsNone(vars(first)["comfy_force_forward"])
+        self.assertNotIn("comfy_force_forward", vars(last))
+        self.assertNotIn("forward_ggml_cast_weights", vars(last))
+        self.assertNotIn("forward", vars(first))
+        self.assertNotIn("forward", vars(last))
+        branch.patch_model(load_weights=False)
+        self.assertIs(first.comfy_force_forward, True)
+        self.assertIn("forward", vars(last))
+        branch.eject_model()
+        self.assertIs(first.forward_ggml_cast_weights, original_method)
+        self.assertNotIn("forward", vars(last))
+
+    def test_unsupported_cuda_device_uses_legacy_fallback(self):
+        from fusionrt_comfy.nodes import apply_fusionrt_ops
+
+        layer = self.make_legacy_linear()
+        root = nn.ModuleDict({"proj": layer})
+        patcher = self.make_patcher(root, fusionrt=False)
+        branch, _ = apply_fusionrt_ops(patcher, strict=True)
+        x = self.exact_x()
+        expected = layer(x)
+        with (
+            mock.patch.object(self.bridge, "is_cuda_device_supported", return_value=False),
+            mock.patch.object(self.bridge, "cuda_device_unsupported_reason", return_value="test GPU arch"),
+            mock.patch.object(self.bridge, "quantized_linear", side_effect=AssertionError("packed dispatch")),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "strict.*test GPU arch.*Disable strict"):
+                apply_fusionrt_ops(patcher, strict=True)
+            branch.inject_model()
+            try:
+                torch.testing.assert_close(layer(x), expected)
+            finally:
+                branch.eject_model()
 
 
 class MockSolAttention(nn.Module):
@@ -477,21 +808,49 @@ class SolLifecycleTests(ComfyTestCase):
             self.accel.apply_sol_vae_acceleration(vae)
         self.assertFalse(vae.patcher.injections)
 
+    def test_no_candidate_returns_original_and_uses_native_attention(self):
+        from fusionrt_comfy.nodes import FusionRTApplySolVAE
+
+        vae = self.make_vae()
+        layer = vae.first_stage_model.decoder.blocks[0].attn
+        original = layer.attention
+        with mock.patch.dict(self.accel._attention_kernels, clear=True), self.assertLogs(self.accel.__name__) as logs:
+            out, = FusionRTApplySolVAE().apply_vae(vae)
+        self.assertIs(out, vae)
+        self.assertFalse(vae.patcher.injections)
+        self.assertIs(layer.attention, original)
+        self.assertIn("Using native Sol attention", "\n".join(logs.output))
+
+    def test_convrot_requires_explicit_override_and_compatible_candidate(self):
+        vae = self.make_vae()
+        name = "test_convrot"
+        candidate = mock.Mock()
+        with mock.patch.object(self.accel, "_is_convrot_int8", return_value=True):
+            self.accel.register_sol_attention_kernel(name, candidate, supports=lambda *_: True)
+            self.addCleanup(self.accel.unregister_sol_attention_kernel, name)
+            self.assertIs(self.accel.apply_sol_vae_acceleration(vae)[0], vae)
+            self.assertIs(self.accel.apply_sol_vae_acceleration(vae, allow_convrot_override=True)[0], vae)
+            self.accel.unregister_sol_attention_kernel(name)
+            self.accel.register_sol_attention_kernel(name, candidate, supports=lambda *_: True, supports_convrot=True)
+            clone, _ = self.accel.apply_sol_vae_acceleration(vae, allow_convrot_override=True)
+            self.assertIsNot(clone, vae)
+            self.assertTrue(clone.patcher.injections)
+
     def test_mock_sol_hook_dispatch_and_exact_restore(self):
         vae = self.make_vae()
         layers = [block.attn for block in vae.first_stage_model.decoder.blocks]
         originals = [layer.attention for layer in layers]
+        candidate = mock.Mock(side_effect=lambda q, k, v: F.scaled_dot_product_attention(q, k, v)
+                              .transpose(1, 2).reshape(q.shape[0], q.shape[2], 2048))
+        name = "test_rectangular_fp16"
+        self.accel.register_sol_attention_kernel(name, candidate, supports=lambda q, k, v: q.is_contiguous())
+        self.addCleanup(self.accel.unregister_sol_attention_kernel, name)
         clone, report = self.accel.apply_sol_vae_acceleration(vae)
         self.assertTrue(report["is_sol_vae"])
         self.assertEqual(len(report["eligible_modules"]), 24)
         self.assertIs(clone.first_stage_model, vae.first_stage_model)
         self.assertIsNot(clone.patcher, vae.patcher)
         self.assertFalse(vae.patcher.injections)
-        candidate = mock.Mock(side_effect=lambda q, k, v: F.scaled_dot_product_attention(q, k, v)
-                              .transpose(1, 2).reshape(q.shape[0], q.shape[2], 2048))
-        name = "test_rectangular_fp16"
-        self.accel.register_sol_attention_kernel(name, candidate, supports=lambda q, k, v: q.is_contiguous())
-        self.addCleanup(self.accel.unregister_sol_attention_kernel, name)
         layer = layers[0]
         try:
             clone.patcher.inject_model()
@@ -524,7 +883,7 @@ class SolLifecycleTests(ComfyTestCase):
 
 class NativeSolGeometryTests(unittest.TestCase):
     def test_shifted_clipped_windows_and_global_rows(self):
-        if numerics.add_comfyui_root() is None:
+        if comfy_test_root() is None:
             self.skipTest("Set COMFYUI_DIR to a ComfyUI checkout")
         from comfy.ldm.minimax import vae
 

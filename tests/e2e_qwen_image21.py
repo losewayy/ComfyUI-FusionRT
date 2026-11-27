@@ -31,6 +31,11 @@ FUSION_NODES = (
 PACKS = ("ComfyUI-GGUF", "ComfyUI-FusionRT")
 LORA_TARGETS = ("transformer_blocks.0.attn.to_q", "transformer_blocks.0.img_mlp.gate_up")
 GIB = 1024**3
+GATES = {
+    "max_latent_rel_l2": 0.06, "max_image_mae": 0.012, "min_image_psnr_db": 32.0,
+    "min_packed_call_coverage": 0.95, "max_sampling_fallback_calls": 0,
+    "max_dense_fallback_weights": 5, "max_dense_fallback_bytes": 256 * 1024**2,
+}
 
 
 def parse_args(argv):
@@ -46,6 +51,8 @@ def parse_args(argv):
         "soft pink clouds and a pale blue sea, wide shot, natural landscape photography."
     ))
     parser.add_argument("--negative-prompt", default="")
+    parser.add_argument("--include-prompts", action="store_true", help="include prompts in the shared timings JSON")
+    parser.add_argument("--repeats", type=int, default=1, help="rotated timing rounds, one round reports a smoke test")
     parser.add_argument("--q6-a", action="store_true", help="run the Q6_A diagnostic even if raw Q6_K is faster")
     parser.add_argument("--reserve-vram", type=float, metavar="GIB",
                         help="override ComfyUI's VRAM reserve after prompt encoding to exercise CPU offloading")
@@ -58,6 +65,10 @@ def parse_args(argv):
         parser.error("--out-dir must be outside Git checkouts")
     if args.steps < 2 or args.resolution < 32 or args.resolution % 32:
         parser.error("use at least two steps and a positive resolution divisible by 32")
+    if args.repeats < 1:
+        parser.error("--repeats must be positive")
+    if not math.isfinite(args.cfg):
+        parser.error("--cfg must be finite")
     if args.reserve_vram is not None and (not math.isfinite(args.reserve_vram) or args.reserve_vram < 0):
         parser.error("--reserve-vram must be a finite, non-negative number of GiB")
     for name in ("gguf", "text_encoder", "vae"):
@@ -187,18 +198,58 @@ def relative_l2(actual, ref):
     import torch
 
     actual, ref = actual.float(), ref.float()
-    return (torch.linalg.vector_norm(actual - ref) / torch.linalg.vector_norm(ref)).item()
+    return (torch.linalg.vector_norm(actual - ref) / torch.linalg.vector_norm(ref).clamp_min(1e-8)).item()
 
 
 def parity(samples, pixels, reference):
     latent, image = reference
     error = pixels.float() - image.float()
     mse = error.square().mean().item()
-    return {
+    values = {
         "latent_rel_l2": relative_l2(samples, latent),
         "image_mae": error.abs().mean().item(),
         "image_psnr_db": -10 * math.log10(mse) if mse else "inf",
     }
+    return {name: value if value == "inf" or math.isfinite(value) else None for name, value in values.items()}
+
+
+def check_route(route, metrics, baseline):
+    quality = metrics["parity_vs_baseline"]
+    latent, mae, psnr = (quality[key] for key in ("latent_rel_l2", "image_mae", "image_psnr_db"))
+    packed_format = "Q6_A" if route == "direct_q6_a" else "Q6_K"
+    actual = metrics["calls"]["packed_linear"].get(packed_format, 0)
+    expected = baseline["calls"]["gguf_dequantize"].get("Q6_K", 0)
+    coverage = actual / expected if expected else 0.0
+    metrics["packed_call_coverage"] = {"format": packed_format, "calls": actual, "baseline_q6_k_calls": expected,
+                                       "fraction": coverage}
+    load = metrics.get("load_report", {})
+    apply = metrics.get("apply_report", {})
+    checks = {
+        "latent_rel_l2": latent is not None and math.isfinite(latent) and latent <= GATES["max_latent_rel_l2"],
+        "image_mae": mae is not None and math.isfinite(mae) and mae <= GATES["max_image_mae"],
+        "image_psnr_db": (psnr == "inf" and mae == 0) or (
+            isinstance(psnr, (int, float)) and math.isfinite(psnr) and psnr >= GATES["min_image_psnr_db"]),
+        "packed_call_coverage": coverage >= GATES["min_packed_call_coverage"],
+        "sampling_fallback_calls": metrics["fallback_dequantize_calls"] <= GATES["max_sampling_fallback_calls"],
+        "dense_fallback_weights": load.get("dense_fallback", 0) <= GATES["max_dense_fallback_weights"],
+        "dense_fallback_bytes": load.get("dense_fallback_bytes", 0) <= GATES["max_dense_fallback_bytes"],
+        "apply_demotions": apply.get("demoted", 0) == 0,
+    }
+    return [name for name, passed in checks.items() if not passed]
+
+
+def timing_summary(runs):
+    summary = {}
+    for route in runs[0]["routes"]:
+        summary[route] = {}
+        for key in ("cold_load_s", "sampling_s", "warm_step_s"):
+            samples = [run["routes"][route][key] for run in runs]
+            iqr = None
+            if len(samples) > 1:
+                q1, _, q3 = statistics.quantiles(samples, n=4, method="inclusive")
+                iqr = q3 - q1
+            summary[route][key] = {"median": statistics.median(samples), "iqr": iqr}
+    return summary
 
 
 def smoke_lora(model, node, args, conditioning, noise, bridge, gguf_ops, quant):
@@ -265,9 +316,15 @@ def smoke_lora(model, node, args, conditioning, noise, bridge, gguf_ops, quant):
 def main(argv=None):
     args = parse_args(argv)
     args.out_dir.mkdir(parents=True, exist_ok=True)
+    file_log = logging.FileHandler(args.out_dir / "benchmark.log", mode="w", encoding="utf-8")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", handlers=[
-        logging.StreamHandler(), logging.FileHandler(args.out_dir / "benchmark.log", mode="w", encoding="utf-8"),
+        logging.StreamHandler(), file_log,
     ])
+    file_log.handle(logging.LogRecord(
+        __name__, logging.INFO, __file__, 0, "Arguments: %r", (vars(args),), None,
+    ))
+    logging.info("Qwen-Image-2.1 %s (%d round%s)", "smoke test" if args.repeats == 1 else "benchmark",
+                 args.repeats, "" if args.repeats == 1 else "s")
     nodes = load_nodes(args.comfyui_dir, args.out_dir)
     import torch
     from PIL import Image
@@ -281,8 +338,8 @@ def main(argv=None):
     loader = importlib.import_module(f"{package}.loader")
     quant = importlib.import_module(f"{package}.quant")
     gguf_ops = importlib.import_module(cls["UnetLoaderGGUF"].__module__.rsplit(".", 1)[0] + ".ops")
-    if not torch.cuda.is_available() or not bridge.is_available():
-        raise RuntimeError(f"CUDA and a working FusionRT extension are required: {bridge.load_error()}")
+    if not bridge.is_cuda_device_supported():
+        raise RuntimeError(bridge.cuda_device_unsupported_reason())
 
     gguf_name = model_filename("diffusion_models", args.gguf)
     model_filename("fusionrt_unet_gguf", args.gguf)
@@ -292,22 +349,23 @@ def main(argv=None):
         "device": torch.cuda.get_device_name(), "torch": torch.__version__, "comfyui": comfy_version,
         "comfy_kitchen": version("comfy-kitchen"), "comfy_aimdo": version("comfy-aimdo"),
         "nodes": {name: cls[name].RELATIVE_PYTHON_MODULE for name in (*FUSION_NODES, "UnetLoaderGGUF", "TextEncodeQwenImage21")},
-        "inputs": {key: value.name if isinstance(value, Path) else value for key, value in vars(args).items()
-                   if key not in ("comfyui_dir", "out_dir")},
+        "inputs": {key: getattr(args, key) for key in ("resolution", "steps", "seed", "cfg", "q6_a", "reserve_vram")},
+        "mode": "smoke" if args.repeats == 1 else "benchmark",
+        "repeats": args.repeats,
         "settings": {"sampler": "euler", "scheduler": "simple", "vram": "LOW_VRAM", "dynamic_vram": False},
         "timing": "Cold is fresh node load including Apply setup (OS file cache is not flushed). "
                   "Sampling wall includes model staging. Warm is mean CUDA event interval after the first Euler callback.",
-        "routes": {},
+        "gates": GATES, "gate_failures": [], "runs": [], "status": "running",
     }
+    if args.include_prompts:
+        report["inputs"].update(prompt=args.prompt, negative_prompt=args.negative_prompt)
 
     def save_report():
         (args.out_dir / "timings.json").write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
 
     def load_route(route):
-        if route == "direct_q6_a":
-            model, _ = loader.load_gguf_diffusion_model(str(args.gguf), allow_q6_a=True)
-        elif route == "direct":
-            model, = cls["FusionRTGGUFLoader"]().load_unet(gguf_name)
+        if route in ("direct", "direct_q6_a"):
+            model, = cls["FusionRTGGUFLoader"]().load_unet(gguf_name, repack_q6_a=(route == "direct_q6_a"))
         else:
             model, = cls["UnetLoaderGGUF"]().load_unet(gguf_name)
             if route == "apply":
@@ -316,8 +374,8 @@ def main(argv=None):
             raise RuntimeError(f"{route} did not load QwenImage21 with a legacy model patcher")
         return model
 
-    def run_route(route, reference=None):
-        logging.info("Running %s", route)
+    def run_route(route, repeat):
+        logging.info("Round %d, running %s", repeat, route)
         captured = {}
 
         def load_direct(*args, **kwargs):
@@ -338,9 +396,6 @@ def main(argv=None):
             torch.cuda.synchronize(model.load_device)
         cold = time.perf_counter() - start
         latent, metrics = sample(model, args, conditioning, noise, bridge, gguf_ops, args.steps)
-        packed_format = "Q6_A" if route == "direct_q6_a" else "Q6_K"
-        if route != "baseline" and not metrics["calls"]["packed_linear"][packed_format]:
-            raise RuntimeError(f"{route} made no {packed_format} packed linear calls")
         metrics.update(captured, cold_load_s=cold)
         unload_models()
         pixels = nodes.VAEDecode().decode(vae, {"samples": latent})[0][0].float().cpu()
@@ -350,26 +405,14 @@ def main(argv=None):
             raise RuntimeError(f"Nonfinite decoded image values in {route}")
         unload_models()
         pixels = pixels.clamp(0, 1)
-        filename = f"{route}.png"
+        filename = f"{route}.png" if args.repeats == 1 else f"round-{repeat:02d}-{route}.png"
         Image.fromarray(pixels.mul(255).round().to(torch.uint8).numpy()).save(args.out_dir / filename)
-        metrics.update(image=filename, image_channels=pixels.shape[-1],
-                       parity_vs_baseline=parity(latent, pixels, reference or (latent, pixels)))
-        report["routes"][route] = metrics
-        save_report()
+        metrics.update(image=filename, image_channels=pixels.shape[-1])
         logging.info("%s: load %.3fs, sample %.3fs, warm %.3fs/it, calls %s", route, cold,
                      metrics["sampling_s"], metrics["warm_step_s"], metrics["calls"])
-        if route == "direct":
-            try:
-                report["lora"] = smoke_lora(model, cls["FusionRTLoRABypass"](), args, conditioning, noise,
-                                            bridge, gguf_ops, quant)
-            except Exception as exc:
-                logging.exception("LoRA smoke test failed")
-                report["lora_error"] = str(exc)
-            finally:
-                unload_models()
-                save_report()
-        return latent, pixels
+        return (latent, pixels), metrics
 
+    stage = "conditioning"
     try:
         with torch.inference_mode():
             start = time.perf_counter()
@@ -389,15 +432,50 @@ def main(argv=None):
             report["settings"]["reserve_vram_gib"] = mm.extra_reserved_memory() / GIB
             noise = comfy_sample.prepare_noise(conditioning[2]["samples"], args.seed)
             vae, = nodes.VAELoader().load_vae(vae_name)
-            reference = run_route("baseline")
-            run_route("direct", reference)
-            run_route("apply", reference)
-            baseline = report["routes"]["baseline"]["warm_step_s"]
-            if args.q6_a or any(report["routes"][route]["warm_step_s"] > baseline for route in ("direct", "apply")):
-                run_route("direct_q6_a", reference)
-            if "lora_error" in report:
-                raise RuntimeError("LoRA smoke test failed. See benchmark.log for details.")
+            stage = "sampling"
+            routes = ["baseline", "direct", "apply"]
+            if args.q6_a:
+                routes.append("direct_q6_a")
+            for repeat in range(1, args.repeats + 1):
+                rotation = (repeat - 1) % len(routes)
+                order = routes[rotation:] + routes[:rotation]
+                run = {"round": repeat, "route_order": order, "routes": {}}
+                report["runs"].append(run)
+                outputs = {}
+                for route in order:
+                    outputs[route], run["routes"][route] = run_route(route, repeat)
+                baseline = run["routes"]["baseline"]
+                if repeat == 1 and not args.q6_a and any(
+                    run["routes"][name]["warm_step_s"] > baseline["warm_step_s"] for name in ("direct", "apply")
+                ):
+                    route = "direct_q6_a"
+                    routes.append(route)
+                    order.append(route)
+                    outputs[route], run["routes"][route] = run_route(route, repeat)
+                for route, metrics in run["routes"].items():
+                    metrics["parity_vs_baseline"] = parity(*outputs[route], outputs["baseline"])
+                    if route != "baseline":
+                        for gate in check_route(route, metrics, baseline):
+                            report["gate_failures"].append({"round": repeat, "route": route, "gate": gate})
+                save_report()
+            report["summary"] = timing_summary(report["runs"])
+            for route, metrics in report["summary"].items():
+                for name, metric in metrics.items():
+                    iqr = "n/a (smoke)" if metric["iqr"] is None else f"{metric['iqr']:.3f} s"
+                    logging.info("%s %s median %.3f s, IQR %s", route, name, metric["median"], iqr)
+            if report["gate_failures"]:
+                stage = "gates"
+                raise RuntimeError(f"{len(report['gate_failures'])} Qwen-Image-2.1 gates failed. See timings.json.")
+            stage = "lora"
+            model = load_route("direct")
+            report["lora"] = smoke_lora(model, cls["FusionRTLoRABypass"](), args, conditioning, noise,
+                                        bridge, gguf_ops, quant)
+            report["status"] = "passed"
+            save_report()
     except Exception:
+        report["status"] = "failed"
+        report["failure_stage"] = stage
+        save_report()
         logging.exception("Benchmark failed")
         raise
     finally:
