@@ -10,6 +10,7 @@ from contextlib import ExitStack
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest import mock
+from weakref import ref
 
 import gguf
 import torch
@@ -742,6 +743,136 @@ class CudaLifecycleTests(ComfyTestCase):
                 torch.testing.assert_close(layer(x), expected)
             finally:
                 branch.eject_model()
+
+
+class NativeNVFP4LifecycleTests(ComfyTestCase):
+    def setUp(self):
+        self.device = torch.device("cuda", torch.cuda.current_device()) if torch.cuda.is_available() else self.cpu
+        if not self.bridge.nvfp4_device_supported(self.device):
+            self.skipTest("Native NVFP4 requires sm_120+ and FP4-capable cuBLASLt")
+        self.addCleanup(self.mm.reset_cast_buffers)
+        self.addCleanup(torch.cuda.synchronize, self.device)
+
+    def make_linear(self, k=96, bias=False):
+        gen = torch.Generator(device=self.device).manual_seed(27)
+        w = torch.randn((160, k), device=self.device, dtype=torch.bfloat16, generator=gen)
+        x = torch.randn((2, 12, k), device=self.device, dtype=w.dtype, generator=gen)
+        scale = torch.tensor(0.001, device=self.device)
+        return numerics.native_nvfp4_linear(w, scale, w[:, 0].contiguous() if bias else None), x
+
+    def test_cache_reuses_prepared_storage_and_releases_it_on_partial_unload(self):
+        from fusionrt_comfy.nodes import apply_fusionrt_ops
+
+        layer, x = self.make_linear()
+        root = nn.ModuleDict({"proj": layer})
+        expected = layer(x)
+        raw = layer.weight._qdata
+        unaligned = torch.empty(raw.numel() + 1, dtype=torch.uint8, device=self.device)[1:].view_as(raw)
+        unaligned.copy_(raw)
+        layer.weight._qdata = unaligned
+        patcher = self.patcher_type(root, self.device, self.cpu)
+        branch, stats = apply_fusionrt_ops(patcher, strict=True, nvfp4=True)
+        self.addCleanup(branch.unpatch_model, self.cpu)
+        self.assertEqual(stats["by_format"], {"NVFP4": 1})
+        branch.patch_model(device_to=self.device)
+
+        with mock.patch.object(self.bridge, "nvfp4_linear", wraps=self.bridge.nvfp4_linear) as linear:
+            for _ in range(2):
+                torch.testing.assert_close(layer(x), expected, rtol=0, atol=0)
+            first, second = linear.call_args_list
+            packed = first.args[1]
+            self.assertIs(packed, second.args[1])
+            self.assertNotEqual(packed.data_ptr(), unaligned.data_ptr())
+            cached = ref(packed)
+            del first, second, packed
+            linear.reset_mock()
+
+            # In-place edits can preserve the wrapper identity and data pointer.
+            layer.input_scale.fill_(0.0023)
+            layer(x)
+            self.assertEqual(linear.call_args.kwargs["x_global_scale"], layer.input_scale.item())
+            self.assertIsNone(cached())
+            cached = ref(linear.call_args.args[1])
+            linear.reset_mock()
+
+        branch.partially_unload(self.cpu, 1)
+        self.assertIsNone(cached())
+        self.assertEqual(layer.weight.device, self.cpu)
+        self.assertIsInstance(layer.weight, self.ops.QuantizedTensor)
+
+    def test_dit_swiglu_uses_native_weight_cast_for_cpu_offload(self):
+        from fusionrt_comfy.nodes import apply_fusionrt_ops
+
+        layer, x = self.make_linear()
+        gate_up = torch.cat((x, x), dim=-1)
+        layer.to(self.cpu)
+        expected = self.ops.linear_input_act(layer, gate_up, "swiglu")
+        patcher = self.patcher_type(layer, self.device, self.cpu)
+        branch, _ = apply_fusionrt_ops(patcher, strict=True, nvfp4=True)
+        branch.inject_model()
+        try:
+            with mock.patch.object(self.bridge, "nvfp4_linear", wraps=self.bridge.nvfp4_linear) as linear:
+                torch.testing.assert_close(self.ops.linear_input_act(layer, gate_up, "swiglu"), expected, rtol=0, atol=0)
+                linear.assert_called_once()
+            self.assertEqual(layer.weight.device, self.cpu)
+        finally:
+            branch.eject_model()
+
+    def test_lora_fallback_and_unpatch_restore(self):
+        from fusionrt_comfy.nodes import apply_fusionrt_ops
+
+        layer, x = self.make_linear()
+        root = nn.ModuleDict({"proj": layer})
+        original = layer.forward
+        expected = layer(x)
+        patcher = self.patcher_type(root, self.device, self.cpu)
+        base, _ = apply_fusionrt_ops(patcher, strict=True, nvfp4=True)
+        lora = base.clone()
+        self.addCleanup(lora.unpatch_model, self.cpu)
+        self.addCleanup(base.unpatch_model, self.cpu)
+        delta = torch.full_like(layer.weight.dequantize(), 0.125)
+        self.assertEqual(lora.add_patches({"proj.weight": ("diff", (delta,))}), ["proj.weight"])
+
+        with mock.patch.object(self.bridge, "nvfp4_linear", wraps=self.bridge.nvfp4_linear) as linear:
+            lora.patch_model(device_to=self.device)
+            changed = layer(x)
+            torch.testing.assert_close(changed, original(x), rtol=0, atol=0)
+            self.assertFalse(torch.equal(changed, expected))
+            linear.assert_not_called()
+            lora.unpatch_model(self.cpu)
+            self.assertNotIn("forward", vars(layer))
+            self.assertNotIn("comfy_force_forward", vars(layer))
+            base.patch_model(device_to=self.device)
+            torch.testing.assert_close(layer(x), expected, rtol=0, atol=0)
+            linear.assert_called_once()
+
+    def test_ineligible_and_workspace_oom_use_native_linear(self):
+        from fusionrt_comfy.nodes import apply_fusionrt_ops
+
+        layer, x = self.make_linear()
+        narrow, _ = self.make_linear(k=80)
+        biased, _ = self.make_linear(bias=True)
+        root = nn.ModuleDict({"proj": layer, "narrow": narrow, "biased": biased})
+        patcher = self.patcher_type(root, self.device, self.cpu)
+        with mock.patch.object(self.bridge, "nvfp4_device_supported", return_value=False):
+            disabled, stats = apply_fusionrt_ops(patcher, nvfp4=True)
+            self.assertEqual(stats["injected"], 0)
+            self.assertFalse(disabled.injections)
+        disabled, _ = apply_fusionrt_ops(patcher)
+        self.assertFalse(disabled.injections)
+
+        branch, stats = apply_fusionrt_ops(patcher, strict=True, nvfp4=True)
+        self.addCleanup(branch.eject_model)
+        self.assertEqual((stats["eligible"], stats["injected"], stats["demoted"]), (1, 1, 2))
+        expected, expected_fp32 = layer(x), layer(x.float())
+        branch.inject_model()
+        self.assertNotIn("forward", vars(narrow))
+        self.assertNotIn("forward", vars(biased))
+        with mock.patch.object(self.bridge, "nvfp4_linear", side_effect=torch.OutOfMemoryError("workspace")) as linear:
+            torch.testing.assert_close(layer(x.float()), expected_fp32, rtol=0, atol=0)
+            linear.assert_not_called()
+            torch.testing.assert_close(layer(x), expected, rtol=0, atol=0)
+            linear.assert_called_once()
 
 
 class MockSolAttention(nn.Module):

@@ -226,3 +226,11 @@ def nvfp4_linear(
 ) -> torch.Tensor:
     """Use native FP4 GEMM, with on-device amax scaling when x_global_scale <= 0."""
     return _require_extension().nvfp4_linear(x, w_qdata, w_scales_swizzled, w_global_scale, bias, x_global_scale, dtype)
+
+
+def nvfp4_linear_bf16(x, qdata, scales, weight_scale, input_scale):
+    return nvfp4_linear(x, qdata, scales, weight_scale, x_global_scale=input_scale, dtype=torch.bfloat16)
+
+
+def nvfp4_linear_fp16(x, qdata, scales, weight_scale, input_scale):
+    return nvfp4_linear(x, qdata, scales, weight_scale, x_global_scale=input_scale, dtype=torch.float16)

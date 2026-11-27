@@ -8,7 +8,7 @@ This is an early personal research project for running quantized GGUF diffusion 
 
 - **Direct GGUF loader (`FusionRT GGUF Loader`)**: Uses ComfyUI's native `QuantizedTensor` to keep eligible DiT linear weights packed on CUDA with CPU pinning and LowVRAM offload (`Q4_K`/`Q4_KA`, `Q6_K`/`Q6_A`, `Q8_0`/`Q8_A`, `Q4_0`/`Q4_A`, `Q4_1`, `Q5_K`, `Q3_K`, `Q2_K`, `MXFP4`, `IQ*`, `TQ*`, `PQ2_0`, `PTQ1_0`).
 - **Workflow adapters**: `Apply FusionRT Ops` accelerates eligible layers in existing `ComfyUI-GGUF` workflows; `FusionRT LoRA Bypass` adds adapter updates without dequantizing packed base weights; also includes `FusionRT GGUF CLIP Loader` and an opt-in `Apply FusionRT Sol VAE` hook.
-- **Standalone NVFP4 ops**: Exposes `ops_bridge.nvfp4_*` cuBLASLt FP4 primitives for `sm_120+` GPUs (operator API only; no loader node yet).
+- **Native NVFP4**. Enable `nvfp4` in `Apply FusionRT Ops` after the standard ComfyUI loader. Eligible bias-free BF16/FP16 linears use `ops_bridge.nvfp4_*` cuBLASLt FP4 on `sm_120+` GPUs. Rounding at FP4 quantization ties can differ from comfy-kitchen, and dynamic activation scales currently require a device-to-host scalar read.
 - **Verified baseline**: `Qwen-Image-2.1` `Q6_K` (1024x1024, 8 Euler Simple steps, seed 42, CFG 4, RTX 5070 Ti Laptop 12 GB) sampled in **28.13 s** vs **41.92 s** for `ComfyUI-GGUF` (**1.49x**, -0.435 GiB reserved VRAM, PSNR 37.32 dB). Other targeted families (`MiniMax-H3`, `MiniMax-H3-Image`, `MOSS-Image`) require matching native host support.
 
 ## Install and build
@@ -28,6 +28,7 @@ python setup.py build_ext --inplace
 ```bash
 python -m unittest discover -s tests -p 'test_*.py' -v
 python tests/bench_dit_vs_gguf.py --case smoke --format Q6_K
+python tests/bench_nvfp4_vs_kitchen.py --comfyui-dir /path/to/ComfyUI --case qwen-attn
 ```
 
 ## License

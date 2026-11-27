@@ -1,5 +1,6 @@
 """Synthetic DiT kernel conformance with independent GGUF and FP32 references."""
 
+import json
 import os
 import sys
 import unittest
@@ -24,6 +25,22 @@ def add_comfyui_root():
                 sys.path.insert(0, str(root))
             return root
     return None
+
+
+def native_nvfp4_linear(weight, input_scale=None, bias=None, pre_quant_scale=None):
+    from comfy.ops import mixed_precision_ops
+    from comfy.quant_ops import QuantizedTensor
+
+    n, k = weight.shape
+    packed = QuantizedTensor.from_float(weight.contiguous(), "TensorCoreNVFP4Layout")
+    layer = mixed_precision_ops(compute_dtype=weight.dtype).Linear(k, n, bias=bias is not None, device=weight.device)
+    state = packed.state_dict("weight")
+    state["comfy_quant"] = torch.tensor(list(json.dumps({"format": "nvfp4"}).encode()), dtype=torch.uint8)
+    for name, value in (("input_scale", input_scale), ("bias", bias), ("pre_quant_scale", pre_quant_scale)):
+        if value is not None:
+            state[name] = value
+    layer.load_state_dict(state)
+    return layer
 
 
 REPACKS = {"Q4_K": "Q4_KA", "Q4_0": "Q4_A", "Q8_0": "Q8_A", "Q6_K": "Q6_A"}
@@ -352,6 +369,39 @@ class CudaNumericsTests(unittest.TestCase):
                 torch.testing.assert_close(value, expected, rtol=2e-5, atol=2e-5)
                 rel_l2, _ = rel_l2_and_cos(value, expected)
                 print(f"\nNVFP4 {input_dtype} scale={activation_scale}: rel_l2={rel_l2:.6g}", flush=True)
+
+    def test_native_nvfp4_apply_bitwise_parity(self):
+        if not self.bridge.nvfp4_device_supported(self.device):
+            self.skipTest("Native NVFP4 requires sm_120+ and FP4-capable cuBLASLt")
+        from comfy.model_patcher import ModelPatcher
+        from fusionrt_comfy.nodes import FusionRTApplyOps
+
+        for dtype in (torch.bfloat16, torch.float16):
+            for n, k, fixed in ((160, 96, True), (131, 81, True), (144, 96, False)):
+                with self.subTest(dtype=dtype, n=n, k=k, fixed=fixed):
+                    gen = torch.Generator(device=self.device).manual_seed(1)
+                    weight = torch.randn((n, k), dtype=dtype, device=self.device, generator=gen)
+                    shape = (2, 13, k) if fixed else (37, k)
+                    x = torch.randn(shape, dtype=dtype, device=self.device, generator=gen)
+                    scale = torch.tensor(0.001, device=self.device) if fixed else None
+                    smoothing = torch.linspace(0.8, 1.2, k, device=self.device) if fixed else None
+                    if not fixed:
+                        # Exact FP4 codes avoid differences at rounding ties in the two quantizers.
+                        x = x.sign() * 6.0
+                    layer = native_nvfp4_linear(weight, scale, pre_quant_scale=smoothing)
+                    expected = layer(x)
+                    patcher = ModelPatcher(layer, self.device, torch.device("cpu"))
+                    (branch,) = FusionRTApplyOps().apply_ops(patcher, strict=True, nvfp4=True)
+                    branch.inject_model()
+                    try:
+                        with patch.object(self.bridge, "nvfp4_linear", wraps=self.bridge.nvfp4_linear) as call:
+                            actual = layer(x)
+                            call.assert_called_once()
+                            if fixed:
+                                self.assertEqual(call.call_args.kwargs["x_global_scale"], scale.item())
+                        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+                    finally:
+                        branch.eject_model()
 
     def test_nvfp4_rejects_invalid_tensors(self):
         bridge = self.bridge

@@ -226,9 +226,9 @@ def _get_apply_injection(patcher):
     return injections[0] if injections else patcher.get_attachment(_APPLY_KEY)
 
 
-def apply_fusionrt_ops(model: ModelPatcher, strict: bool = False) -> tuple[ModelPatcher, dict]:
-    """Clone a MODEL and schedule an Apply hook for its compatible GGUF linears."""
-    from . import _extension_unavailable_message, ops_bridge
+def apply_fusionrt_ops(model: ModelPatcher, strict: bool = False, nvfp4: bool = False) -> tuple[ModelPatcher, dict]:
+    """Clone a MODEL and schedule its compatible packed Linear hooks."""
+    from . import _extension_unavailable_message, nvfp4 as native_fp4, ops_bridge
     from .quant import FusionRTOps, is_fusionrt_tensor
 
     stats = {"eligible": 0, "injected": 0, "demoted": 0, "by_format": {}}
@@ -239,12 +239,22 @@ def apply_fusionrt_ops(model: ModelPatcher, strict: bool = False) -> tuple[Model
         return model.clone(), stats
 
     paths = []
+    fp4_paths = []
     by_format = Counter()
     has_ggml_linear = False
+    has_nvfp4_linear = False
     supported_formats = frozenset(ops_bridge.supported_formats())
     with model.use_ejected():
         clone = model.clone()
         for path, module in model.model.named_modules():
+            if nvfp4 and native_fp4.is_native_nvfp4(module):
+                has_nvfp4_linear = True
+                if native_fp4.eligible_module(module):
+                    fp4_paths.append(path)
+                    by_format["NVFP4"] += 1
+                else:
+                    stats["demoted"] += 1
+                continue
             tensor_class = _ggml_tensor_class(module)
             if tensor_class is None or not isinstance(module.weight, tensor_class):
                 continue
@@ -262,8 +272,29 @@ def apply_fusionrt_ops(model: ModelPatcher, strict: bool = False) -> tuple[Model
             paths.append(path)
             by_format[packed[1]] += 1
 
-    stats.update(eligible=len(paths), by_format=dict(by_format))
-    if not has_ggml_linear:
+    stats.update(eligible=len(paths) + len(fp4_paths), by_format=dict(by_format))
+    injections = []
+    if has_nvfp4_linear:
+        if fp4_paths and ops_bridge.nvfp4_device_supported(model.load_device):
+            injections.append(_scoped_method_injection(
+                "forward", tuple(fp4_paths), native_fp4.wrap_linear, comfy_force_forward=True,
+            ))
+            stats["injected"] += len(fp4_paths)
+        stats["demoted"] += len(fp4_paths) - stats["injected"]
+
+    if paths and not model.is_dynamic() and ops_bridge.is_cuda_device_supported(model.load_device):
+        injections.append(_ggml_injection(tuple(paths), ops_bridge, supported_formats))
+        stats["injected"] += len(paths)
+    else:
+        stats["demoted"] += len(paths)
+    if injections:
+        clone.set_injections(_APPLY_KEY, injections)
+        return clone, stats
+
+    if has_nvfp4_linear:
+        reason = ("native NVFP4 requires sm_120+ and FP4-capable FusionRT cuBLASLt"
+                  if fp4_paths else "no native NVFP4 Linear has supported geometry and no bias")
+    elif not has_ggml_linear:
         reason = "this MODEL has no ComfyUI-GGUF Linear layers. Install ComfyUI-GGUF and load a GGUF with its loader, or use FusionRT GGUF Loader directly"
         if find_spec("gguf") is None:
             reason += ". For ComfyUI-GGUF, install its Python 'gguf' package in ComfyUI's environment"
@@ -273,17 +304,9 @@ def apply_fusionrt_ops(model: ModelPatcher, strict: bool = False) -> tuple[Model
         reason = "the source uses dynamic VRAM. Restart ComfyUI with --disable-dynamic-vram and reload the GGUF"
     elif not ops_bridge.is_available():
         reason = _extension_unavailable_message()
-    elif not ops_bridge.is_cuda_device_supported(model.load_device):
+    else:
         detail = ops_bridge.cuda_device_unsupported_reason(model.load_device)
         reason = f"packed CUDA is unavailable for the MODEL's load device ({detail.rstrip('.')})"
-    else:
-        clone.set_injections(_APPLY_KEY, [
-            _ggml_injection(tuple(paths), ops_bridge, supported_formats),
-        ])
-        stats["injected"] = len(paths)
-        return clone, stats
-
-    stats["demoted"] += len(paths)
     if strict:
         raise RuntimeError(f"Apply FusionRT Ops (strict): {reason.rstrip('.')}. Disable strict to keep the original model operations.")
     _LOG.info("Apply FusionRT Ops: %s. Using the original model operations.", reason.rstrip("."))
@@ -371,12 +394,15 @@ class FusionRTApplyOps:
     @classmethod
     def INPUT_TYPES(cls):
         return {
-            "required": {"model": ("MODEL", {"tooltip": "Connect a model loaded by ComfyUI-GGUF or FusionRT GGUF Loader."})},
-            "optional": {"strict": ("BOOLEAN", {"default": False, "tooltip": "Raise an error if packed acceleration cannot be scheduled. Otherwise keep the original operations."})},
+            "required": {"model": ("MODEL", {"tooltip": "Connect a native NVFP4 model or a model from a GGUF loader."})},
+            "optional": {
+                "strict": ("BOOLEAN", {"default": False, "tooltip": "Raise an error if packed acceleration cannot be scheduled. Otherwise keep the original operations."}),
+                "nvfp4": ("BOOLEAN", {"default": False, "tooltip": "Enable FusionRT cuBLASLt on eligible native NVFP4 linears. FP4 rounding at quantization ties can differ from ComfyUI."}),
+            },
         }
 
-    def apply_ops(self, model, strict=False):
-        model, stats = apply_fusionrt_ops(model, strict=strict)
+    def apply_ops(self, model, strict=False, nvfp4=False):
+        model, stats = apply_fusionrt_ops(model, strict=strict, nvfp4=nvfp4)
         _LOG.info(
             "Apply FusionRT Ops: %d eligible, %d scheduled, %d demoted, formats %s",
             stats["eligible"], stats["injected"], stats["demoted"], stats["by_format"],
