@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=64", "torch"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ComfyUI-FusionRT"
+version = "0.1.0"
+description = "FusionRT packed-weight operators for ComfyUI"
+requires-python = ">=3.10"
+dependencies = ["torch"]
+
+[tool.setuptools.packages.find]
+include = ["fusionrt_comfy", "fusionrt_comfy.*"]

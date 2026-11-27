@@ -1,0 +1,286 @@
+"""Synthetic DiT kernel conformance with independent GGUF and FP32 references."""
+
+import os
+import sys
+import unittest
+from contextlib import contextmanager
+from pathlib import Path
+
+import gguf
+import numpy as np
+import torch
+from torch.nn import functional as F
+
+
+def add_comfyui_root():
+    env = os.environ.get("COMFYUI_DIR")
+    candidates = [Path(env)] if env else [Path(__file__).resolve().parents[2] / "ComfyUI"]
+    for candidate in candidates:
+        root = candidate.resolve()
+        if (root / "comfy").is_dir():
+            if str(root) not in sys.path:
+                sys.path.insert(0, str(root))
+            return root
+    return None
+
+
+REPACKS = {"Q4_K": "Q4_KA", "Q4_0": "Q4_A", "Q8_0": "Q8_A"}
+RAW_FORMATS = ("Q6_K", "Q4_K", "Q4_0", "Q8_0", "Q5_K", "Q2_K", "IQ4_XS", "MXFP4", "Q3_K")
+Q8_ACTIVATION_FORMATS = {"Q6_K", "Q4_K", "Q4_KA", "Q4_A", "Q8_A", "Q5_K", "IQ4_XS", "MXFP4"}
+BLOCK_256_FORMATS = ("Q6_K", "Q4_K", "Q4_KA", "Q4_A", "Q8_A", "Q5_K", "Q2_K", "IQ4_XS", "Q3_K")
+UNALIGNED_K = (32, 96, 128, 2688)
+DTYPES = (torch.float32, torch.float16, torch.bfloat16)
+KERNEL_REL_L2 = dict(zip(DTYPES, (1e-4, 1e-3, 6e-3)))
+MODEL_CASES = (
+    ("Qwen-Image-2.1", "Q6_K", 2500, 4096, 4096),
+    ("MiniMax-H3 video", "Q4_K", 65, 5376, 7168),
+    ("MiniMax-H3-Image", "Q4_KA", 32, 5376, 5376),
+    ("MOSS-Image", "IQ4_XS", 16, 3072, 3072),
+    ("Sol-H3-VAE", "Q8_A", 65, 2048, 3072),
+)
+
+
+def make_raw_weight(format_name, n, k, seed=17):
+    """Build legal blocks without FusionRT encoder/decoder dependencies."""
+    qtype = gguf.GGMLQuantizationType[format_name]
+    block_size, block_bytes = gguf.GGML_QUANT_SIZES[qtype]
+    if k % block_size:
+        raise ValueError(f"{format_name} requires complete {block_size}-value blocks")
+    rng = np.random.default_rng(seed)
+    blocks = rng.integers(0, 256, (n * (k // block_size), block_bytes), dtype=np.uint8)
+
+    def half_scale(offset, denominator):
+        scale = rng.integers(1, 9, len(blocks), dtype=np.uint8) / denominator
+        blocks[:, offset:offset + 2] = scale.astype("<f2").view(np.uint8).reshape(-1, 2)
+
+    if format_name in {"Q4_0", "Q8_0", "IQ4_XS"}:
+        half_scale(0, {"Q4_0": 256, "Q8_0": 4096, "IQ4_XS": 65536}[format_name])
+    elif format_name in {"Q4_K", "Q5_K"}:
+        half_scale(0, 4096)
+        half_scale(2, 1024)
+        # Set a low bit in each packed 6-bit scale/min field.
+        blocks[:, 4:12] |= 1
+        blocks[:, 12:16] |= 0x11
+    elif format_name == "Q6_K":
+        blocks[:, 192:208] |= 1  # Nonzero signed subscales.
+        half_scale(208, 65536)
+    elif format_name == "Q2_K":
+        blocks[:, :16] |= 0x11
+        half_scale(80, 512)
+        half_scale(82, 512)
+    elif format_name == "Q3_K":
+        blocks[:, 96:104] |= 0x11
+        half_scale(108, 2048)
+    elif format_name == "MXFP4":
+        blocks[:, 0] = rng.integers(119, 124, len(blocks), dtype=np.uint8)
+    return torch.from_numpy(blocks.reshape(n, -1))
+
+
+def gguf_weight_fp32(raw, format_name):
+    qtype = gguf.GGMLQuantizationType[format_name]
+    return torch.from_numpy(gguf.dequantize(raw.numpy(), qtype))
+
+
+def make_activations(shape, dtype, device, seed=31):
+    generator = torch.Generator(device=device).manual_seed(seed)
+    blocks = torch.randint(-120, 121, (*shape[:-1], shape[-1] // 32, 32), device=device, generator=generator)
+    # The known block max and quarter-step values avoid ambiguous Q8 rounding ties,
+    # including after conversion to FP16/BF16. Vary the scale between blocks.
+    offsets = torch.randint(0, 2, blocks.shape, device=device, generator=generator).float().mul_(0.5).sub_(0.25)
+    values = blocks.float().add_(offsets)
+    values[..., 0] = 127
+    scales = torch.randint(0, 3, (*values.shape[:-1], 1), device=device, generator=generator)
+    return (values * torch.exp2(scales.float() - 7)).reshape(shape).to(dtype)
+
+
+def q8_1_reference(x):
+    blocks = x.float().reshape(-1, 32)
+    amax = blocks.abs().amax(dim=-1, keepdim=True)
+    inverse = torch.where(amax > 0, 127.0 / amax, 0.0)
+    return ((blocks * inverse).round() * (amax * (1.0 / 127.0))).reshape(x.shape)
+
+
+@contextmanager
+def fp32_matmul():
+    precision = torch.get_float32_matmul_precision()
+    torch.set_float32_matmul_precision("highest")
+    try:
+        yield
+    finally:
+        torch.set_float32_matmul_precision(precision)
+
+
+def rel_l2_and_cos(actual, reference):
+    actual = actual.float().flatten()
+    reference = reference.float().flatten()
+    norm = torch.linalg.vector_norm(reference).clamp_min(1e-8)
+    error = (torch.linalg.vector_norm(actual - reference) / norm).item()
+    cosine = (torch.dot(actual, reference) / (norm * torch.linalg.vector_norm(actual).clamp_min(1e-8))).item()
+    return error, cosine
+
+
+def packed_fixture(bridge, format_name, n, k, seed=17):
+    source = next((raw for raw, packed in REPACKS.items() if packed == format_name), format_name)
+    raw = make_raw_weight(source, n, k, seed)
+    packed = raw
+    if source != format_name:
+        packed, actual = bridge.repack_weight_cpu(raw, source, n, k)
+        if actual != format_name:
+            raise AssertionError(f"Expected repack to {format_name}, got {actual}")
+    return raw, source, packed
+
+
+class FixtureTests(unittest.TestCase):
+    def test_raw_blocks_decode_to_finite_mixed_signs(self):
+        for name in RAW_FORMATS:
+            with self.subTest(format=name):
+                raw = make_raw_weight(name, 33, 256)
+                self.assertTrue(torch.equal(raw, make_raw_weight(name, 33, 256)))
+                self.assertFalse(torch.equal(raw[0], raw[1]))
+                dense = gguf_weight_fp32(raw, name)
+                self.assertEqual(dense.shape, (33, 256))
+                self.assertTrue(torch.isfinite(dense).all().item())
+                self.assertLess(dense.min().item(), 0)
+                self.assertGreater(dense.max().item(), 0)
+
+
+class BridgeTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        add_comfyui_root()
+        from fusionrt_comfy import ops_bridge
+
+        cls.bridge = ops_bridge
+
+    def test_repack_dequantizes_bit_exactly(self):
+        if not self.bridge.is_available():
+            self.skipTest("FusionRT extension is required for CPU repack and decode")
+        for source, target in REPACKS.items():
+            with self.subTest(source=source, target=target):
+                n, k = 33, 768
+                raw, _, packed = packed_fixture(self.bridge, target, n, k)
+                self.assertEqual(self.bridge.repacked_format(source, n, k), target)
+                self.assertEqual(packed.shape, (n, self.bridge.row_bytes_for(target, k)))
+                self.assertEqual(packed.dtype, torch.uint8)
+                self.assertTrue(packed.is_contiguous())
+                self.assertEqual(packed.device.type, "cpu")
+                self.assertFalse(torch.equal(packed, raw))
+                exact = gguf_weight_fp32(raw, source)
+                for weight, name in ((raw, source), (packed, target)):
+                    dequant = self.bridge.dequantize_weight(weight, name, n, k, dtype=torch.float32)
+                    torch.testing.assert_close(dequant, exact, rtol=0, atol=0)
+
+    def test_row_geometry_rejects_unaligned_k(self):
+        for name in BLOCK_256_FORMATS:
+            for k in UNALIGNED_K:
+                with self.subTest(format=name, k=k):
+                    with self.assertRaises(ValueError):
+                        self.bridge.row_bytes_for(name, k)
+
+    def test_loader_eligibility_rejects_unaligned_k(self):
+        from fusionrt_comfy.loader import is_eligible_packed_linear
+
+        key = "transformer_blocks.0.attn.to_q.weight"
+        for name in BLOCK_256_FORMATS:
+            with self.subTest(format=name, k=256):
+                self.assertTrue(is_eligible_packed_linear(key, name, 33, 256))
+            for k in UNALIGNED_K:
+                with self.subTest(format=name, k=k):
+                    self.assertFalse(is_eligible_packed_linear(key, name, 33, k))
+
+
+class CudaNumericsTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        if not torch.cuda.is_available():
+            raise unittest.SkipTest("CUDA is required for packed DiT kernels")
+        add_comfyui_root()
+        from fusionrt_comfy import ops_bridge
+
+        if not ops_bridge.is_available():
+            raise unittest.SkipTest("FusionRT CUDA extension is unavailable")
+        cls.bridge = ops_bridge
+        cls.device = torch.device("cuda", torch.cuda.current_device())
+
+    def check_output(self, output, x, dense, bias, name):
+        self.assertEqual(output.shape, (*x.shape[:-1], dense.shape[0]))
+        self.assertEqual(output.device, x.device)
+        self.assertEqual(output.dtype, x.dtype)
+        self.assertTrue(torch.isfinite(output).all().item())
+        if not output.numel():
+            return None
+
+        bias_fp32 = None if bias is None else bias.float()
+        with fp32_matmul():
+            original = F.linear(x.float(), dense, bias_fp32).to(x.dtype)
+            kernel_x = q8_1_reference(x) if name in Q8_ACTIVATION_FORMATS else x.float()
+            kernel_ref = F.linear(kernel_x, dense, bias_fp32).to(x.dtype)
+        kernel_error, kernel_cosine = rel_l2_and_cos(output, kernel_ref)
+        original_error, original_cosine = rel_l2_and_cos(output, original)
+        self.assertLess(kernel_error, KERNEL_REL_L2[x.dtype], f"{name}: kernel rel_l2={kernel_error:.6g}")
+        self.assertGreater(kernel_cosine, 0.995)
+        self.assertLess(original_error, 0.02, f"{name}: original activation rel_l2={original_error:.6g}")
+        self.assertGreater(original_cosine, 0.995)
+        return kernel_error, original_error, original_cosine
+
+    def test_formats_tail_empty_and_batch_sizes(self):
+        n, k = 33, 256
+        batches = (0, 1, 16, 32, 65)
+        for name in (*RAW_FORMATS, *REPACKS.values()):
+            raw, source, packed = packed_fixture(self.bridge, name, n, k)
+            dense = gguf_weight_fp32(raw, source).to(self.device)
+            packed = packed.to(self.device)
+            for index, m in enumerate(batches):
+                for dtype_index, dtype in enumerate(DTYPES):
+                    with self.subTest(format=name, m=m, dtype=dtype):
+                        shape = (2, 8, k) if m == 16 else (m, k)
+                        x = make_activations(shape, dtype, self.device, seed=31 + index)
+                        if m == 16:
+                            interleaved = x.new_empty((*shape[:-1], 2 * k))
+                            interleaved[..., ::2].copy_(x)
+                            interleaved[..., 1::2].fill_(17)
+                            x = interleaved[..., ::2]
+                            self.assertFalse(x.is_contiguous())
+                        bias = None
+                        if m in (1, 16, 65):
+                            bias_dtype = DTYPES[(index + dtype_index) % len(DTYPES)]
+                            bias = torch.linspace(-0.7, 0.4, n, device=self.device, dtype=bias_dtype)
+                        output = self.bridge.quantized_linear(x, packed, bias, n, name)
+                        self.check_output(output, x, dense, bias, name)
+
+    def test_model_shapes_including_image_sized_strip_mining(self):
+        for model, name, m, k, n in MODEL_CASES:
+            with self.subTest(model=model, format=name, m=m, k=k, n=n):
+                raw, source, packed = packed_fixture(self.bridge, name, n, k)
+                dense = gguf_weight_fp32(raw, source).to(self.device)
+                x = make_activations((m, k), torch.bfloat16, self.device)
+                bias = torch.linspace(-0.5, 0.25, n, device=self.device, dtype=torch.float16)
+                output = self.bridge.quantized_linear(x, packed.to(self.device), bias, n, name)
+                kernel, original, cosine = self.check_output(output, x, dense, bias, name)
+                print(f"\n{model} {name} {m}x{k}x{n}: kernel rel_l2={kernel:.5g}, "
+                      f"original rel_l2={original:.5g}, cosine={cosine:.6f}", flush=True)
+
+    def test_two_streams_order_inputs_and_outputs(self):
+        n, k = 33, 256
+        raw = make_raw_weight("Q6_K", n, k)
+        packed = raw.to(self.device)
+        dense = gguf_weight_fp32(raw, "Q6_K").to(self.device)
+        producer = torch.cuda.current_stream(self.device)
+        streams = [torch.cuda.Stream(device=self.device) for _ in range(2)]
+        results = []
+        for index, stream in enumerate(streams):
+            stream.wait_stream(producer)
+            with torch.cuda.stream(stream):
+                x = make_activations((65, k), torch.float32, self.device, seed=70 + index)
+                output = self.bridge.quantized_linear(x, packed, None, n, "Q6_K")
+                # Consume the result on the same stream before handing it back.
+                results.append((x, output.clone()))
+        for stream in streams:
+            producer.wait_stream(stream)
+        for x, output in results:
+            self.check_output(output, x, dense, None, "Q6_K")
+        self.assertFalse(torch.equal(results[0][1], results[1][1]))
+
+
+if __name__ == "__main__":
+    unittest.main()
