@@ -57,7 +57,7 @@ setup(
         name="fusionrt_comfy._C",
         sources=["csrc/fusionrt_ops_ext.cpp"],
         include_dirs=[str(FUSIONRT_DIR / "include")],
-        libraries=["cuda", "cublas"],
+        libraries=["cuda", "cublas", "cublasLt"],
         extra_compile_args={"cxx": ["/std:c++20", "/MD", "/utf-8"] if WINDOWS else ["-std=c++20"]},
     )],
     cmdclass={"build_ext": FusionRTBuildExtension.with_options(use_ninja=False)},

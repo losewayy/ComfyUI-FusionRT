@@ -281,6 +281,51 @@ class CudaNumericsTests(unittest.TestCase):
             self.check_output(output, x, dense, None, "Q6_K")
         self.assertFalse(torch.equal(results[0][1], results[1][1]))
 
+    def test_nvfp4_matches_comfy_kitchen_and_fp32_linear(self):
+        if torch.cuda.get_device_capability(self.device)[0] < 12:
+            self.skipTest("Native NVFP4 linear requires sm_120 or newer")
+        import comfy_kitchen as kitchen
+        from comfy_kitchen.backends.eager import quantize_nvfp4 as reference_quantize
+        from comfy_kitchen.float_utils import to_blocked
+
+        bridge = self.bridge
+        self.assertTrue(bridge.nvfp4_device_supported(self.device))
+        n, k = 131, 80
+        self.assertEqual(bridge.nvfp4_swizzled_scale_bytes(n, k), 256 * 8)
+        global_scale = 0.5
+        w_scale = torch.tensor(global_scale, device=self.device)
+        fp4 = torch.tensor([-6, -4, -3, -2, -1.5, -1, -0.5, 0, 0.5, 1, 1.5, 2, 3, 4, 6, 0],
+                           device=self.device)
+        indices = torch.arange(n * k, device=self.device).view(n, k)
+        linear_scales = (1 + (indices[:, ::16] // 16 % 4) * 0.25).to(torch.float8_e4m3fn)
+        w = fp4[(indices + indices // 16) % 16] * linear_scales.float().repeat_interleave(16, 1) * w_scale
+
+        qdata, scales = bridge.nvfp4_quantize_2d(w, global_scale)
+        kitchen_qdata, kitchen_scales = kitchen.quantize_nvfp4(w, w_scale)
+        expected_scales = to_blocked(linear_scales.view(torch.uint8))
+        self.assertTrue(torch.equal(qdata, kitchen_qdata))
+        self.assertTrue(torch.equal(scales, kitchen_scales.view(torch.uint8).flatten()))
+        self.assertTrue(torch.equal(bridge.nvfp4_swizzle_scales(linear_scales), expected_scales))
+        self.assertTrue(torch.equal(scales, expected_scales))
+        dense = kitchen.dequantize_nvfp4(kitchen_qdata, w_scale, kitchen_scales, torch.float32)
+        torch.testing.assert_close(bridge.nvfp4_dequantize_2d(qdata, scales, global_scale), dense, rtol=0, atol=0)
+        torch.testing.assert_close(dense, w, rtol=0, atol=0)
+
+        generator = torch.Generator(device=self.device).manual_seed(57)
+        for input_dtype, activation_scale in ((torch.float16, 0.125), (torch.bfloat16, 0.0)):
+            with self.subTest(dtype=input_dtype, activation_scale=activation_scale):
+                x = torch.randn((3, 5, k * 2), device=self.device, generator=generator).to(input_dtype)[..., ::2]
+                bias = torch.linspace(-0.5, 0.5, 2 * n, device=self.device)[::2]
+                x_scale = torch.tensor(activation_scale or x.abs().max().item() / (6 * 448), device=self.device)
+                xq, xs = reference_quantize(x.reshape(-1, k), x_scale)
+                dx = kitchen.dequantize_nvfp4(xq, x_scale, xs, torch.float32).reshape_as(x)
+                with fp32_matmul():
+                    expected = F.linear(dx, dense, bias)
+                value = bridge.nvfp4_linear(x, qdata, kitchen_scales, global_scale, bias, activation_scale, torch.float32)
+                torch.testing.assert_close(value, expected, rtol=2e-5, atol=2e-5)
+                rel_l2, _ = rel_l2_and_cos(value, expected)
+                print(f"\nNVFP4 {input_dtype} scale={activation_scale}: rel_l2={rel_l2:.6g}", flush=True)
+
 
 if __name__ == "__main__":
     unittest.main()

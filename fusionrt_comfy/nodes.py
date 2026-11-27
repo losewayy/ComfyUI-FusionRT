@@ -290,15 +290,17 @@ class FusionRTGGUFLoader:
             "optional": {
                 "repack_for_mmq": ("BOOLEAN", {"default": True}),
                 "dequant_dtype": (list(_DEQUANT_DTYPES), {"default": "default"}),
+                "repack_q6_a": ("BOOLEAN", {"default": False}),
             },
         }
 
-    def load_unet(self, unet_name, repack_for_mmq=True, dequant_dtype="default"):
+    def load_unet(self, unet_name, repack_for_mmq=True, dequant_dtype="default", repack_q6_a=False):
         from .loader import load_gguf_diffusion_model
 
         model, report = load_gguf_diffusion_model(
             _gguf_path(_GGUF_UNET, unet_name),
             repack=repack_for_mmq,
+            allow_q6_a=repack_q6_a,
             dequant_dtype=_DEQUANT_DTYPES[dequant_dtype],
         )
         _log_load_report("FusionRT GGUF Loader", report)

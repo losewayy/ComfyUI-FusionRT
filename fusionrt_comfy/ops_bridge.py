@@ -130,3 +130,51 @@ def dequantize_weight(
     dtype: torch.dtype = torch.float32,
 ) -> torch.Tensor:
     return _require_extension().dequantize_weight(packed_weight, FORMAT_IDS[storage_format], out_features, in_features, dtype)
+
+
+def nvfp4_device_supported(device: torch.device | str | int | None = None) -> bool:
+    if _C is None or not torch.cuda.is_available():
+        return False
+    if isinstance(device, int):
+        return _C.nvfp4_device_supported(device)
+    device = torch.device("cuda" if device is None else device)
+    if device.type != "cuda":
+        return False
+    return _C.nvfp4_device_supported(torch.cuda.current_device() if device.index is None else device.index)
+
+
+def nvfp4_swizzled_scale_bytes(rows: int, cols: int) -> int:
+    """Return the padded byte count for a logical NVFP4 matrix."""
+    return _require_extension().nvfp4_swizzled_scale_bytes(rows, cols)
+
+
+def nvfp4_quantize_2d(x: torch.Tensor, global_scale: float) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return high-nibble-first uint8 qdata and a flat uint8 swizzled scale buffer."""
+    return _require_extension().nvfp4_quantize_2d(x, global_scale)
+
+
+def nvfp4_swizzle_scales(linear_scales: torch.Tensor) -> torch.Tensor:
+    """Swizzle [rows, cols / 16] UE4M3 scales into a flat uint8 cuBLASLt buffer."""
+    return _require_extension().nvfp4_swizzle_scales(linear_scales)
+
+
+def nvfp4_dequantize_2d(
+    qdata: torch.Tensor,
+    swizzled_scales: torch.Tensor,
+    global_scale: float,
+    dtype: torch.dtype = torch.float32,
+) -> torch.Tensor:
+    return _require_extension().nvfp4_dequantize_2d(qdata, swizzled_scales, global_scale, dtype)
+
+
+def nvfp4_linear(
+    x: torch.Tensor,
+    w_qdata: torch.Tensor,
+    w_scales_swizzled: torch.Tensor,
+    w_global_scale: float,
+    bias: torch.Tensor | None = None,
+    x_global_scale: float = 0.0,
+    dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    """Use native FP4 GEMM, with on-device amax scaling when x_global_scale <= 0."""
+    return _require_extension().nvfp4_linear(x, w_qdata, w_scales_swizzled, w_global_scale, bias, x_global_scale, dtype)

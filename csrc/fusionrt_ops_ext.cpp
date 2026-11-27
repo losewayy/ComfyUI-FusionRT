@@ -8,6 +8,7 @@
 #include <torch/csrc/utils/pybind.h>
 
 #include "fusionrt/dit_ops.h"
+#include "fusionrt/nvfp4_ops.h"
 #include "fusionrt/repack.h"
 #include "fusionrt/tensor.h"
 #include "fusionrt/weight_codec.h"
@@ -140,6 +141,145 @@ at::Tensor quantized_linear(const at::Tensor& x, const at::Tensor& packed_weight
     return y;
 }
 
+int nvfp4_dim(int64_t size, const char* name) {
+    TORCH_CHECK(size >= 0 && size <= std::numeric_limits<int>::max(),
+                name, " must be nonnegative and fit in an int");
+    return static_cast<int>(size);
+}
+
+int64_t nvfp4_swizzled_scale_bytes(int64_t rows, int64_t cols) {
+    return fusionrt::cuda_ops::nvfp4_swizzled_scale_bytes(nvfp4_dim(rows, "rows"), nvfp4_dim(cols, "cols"));
+}
+
+void check_nvfp4_scales(const at::Tensor& scales, const at::Device& device) {
+    TORCH_CHECK(scales.device() == device && scales.layout() == at::kStrided && scales.is_contiguous() &&
+                (scales.scalar_type() == at::kByte || scales.scalar_type() == at::kFloat8_e4m3fn),
+                "NVFP4 scales must be contiguous uint8 or float8_e4m3fn on the same CUDA device");
+}
+
+void check_swizzled_scales(const at::Tensor& scales, const at::Device& device, int rows, int cols) {
+    check_nvfp4_scales(scales, device);
+    TORCH_CHECK(scales.numel() == nvfp4_swizzled_scale_bytes(rows, cols), "Incorrect NVFP4 swizzled scale size");
+}
+
+void record_cuda_read(const at::Tensor& tensor, c10::cuda::CUDAStream stream) {
+    c10::cuda::CUDACachingAllocator::recordStream(tensor.storage().data_ptr(), stream);
+}
+
+std::pair<at::Tensor, at::Tensor> nvfp4_quantize_2d(const at::Tensor& x, float global_scale) {
+    TORCH_CHECK(x.is_cuda() && x.layout() == at::kStrided && x.dim() == 2,
+                "NVFP4 quantization requires a strided CUDA matrix");
+    const auto dtype = activation_dtype(x.scalar_type(), "x");
+    const int rows = nvfp4_dim(x.size(0), "rows");
+    const int cols = nvfp4_dim(x.size(1), "cols");
+    const auto scale_bytes = nvfp4_swizzled_scale_bytes(rows, cols);
+    const c10::cuda::CUDAGuard guard(x.device());
+    const auto options = x.options().dtype(at::kByte);
+    auto qdata = at::empty({rows, cols / 2}, options);
+    auto scales = at::empty({scale_bytes}, options);
+    if (x.numel()) {
+        const auto stream = at::cuda::getCurrentCUDAStream(x.device().index());
+        record_cuda_read(x, stream);
+        const auto input = x.resolve_neg().contiguous();
+        fusionrt::cuda_ops::nvfp4_quantize_2d(input.const_data_ptr(), dtype, global_scale,
+                                             qdata.data_ptr<uint8_t>(), scales.data_ptr<uint8_t>(),
+                                             rows, cols, stream.stream());
+    }
+    return {qdata, scales};
+}
+
+at::Tensor nvfp4_swizzle_scales(const at::Tensor& linear_scales) {
+    TORCH_CHECK(linear_scales.is_cuda() && linear_scales.dim() == 2,
+                "NVFP4 linear scales must be a CUDA matrix [rows, cols / 16]");
+    check_nvfp4_scales(linear_scales, linear_scales.device());
+    const int rows = nvfp4_dim(linear_scales.size(0), "rows");
+    const int cols = nvfp4_dim(16LL * nvfp4_dim(linear_scales.size(1), "scale columns"), "cols");
+    const auto scale_bytes = nvfp4_swizzled_scale_bytes(rows, cols);
+    const c10::cuda::CUDAGuard guard(linear_scales.device());
+    auto swizzled = at::empty({scale_bytes}, linear_scales.options().dtype(at::kByte));
+    if (scale_bytes) {
+        const auto stream = at::cuda::getCurrentCUDAStream(linear_scales.device().index());
+        record_cuda_read(linear_scales, stream);
+        fusionrt::cuda_ops::nvfp4_swizzle_scales(static_cast<const uint8_t*>(linear_scales.const_data_ptr()),
+                                               swizzled.data_ptr<uint8_t>(), rows, cols, stream.stream());
+    }
+    return swizzled;
+}
+
+at::Tensor nvfp4_dequantize_2d(const at::Tensor& qdata, const at::Tensor& swizzled_scales,
+                              float global_scale, at::ScalarType dtype) {
+    TORCH_CHECK(qdata.is_cuda() && qdata.dim() == 2, "NVFP4 qdata must be a CUDA matrix [rows, cols / 2]");
+    const int rows = nvfp4_dim(qdata.size(0), "rows");
+    const int cols = nvfp4_dim(2LL * nvfp4_dim(qdata.size(1), "packed columns"), "cols");
+    check_packed(qdata, rows, cols / 2);
+    check_swizzled_scales(swizzled_scales, qdata.device(), rows, cols);
+    const auto output_dtype = activation_dtype(dtype, "output");
+    const c10::cuda::CUDAGuard guard(qdata.device());
+    auto out = at::empty({rows, cols}, qdata.options().dtype(dtype));
+    if (out.numel()) {
+        const auto stream = at::cuda::getCurrentCUDAStream(qdata.device().index());
+        record_cuda_read(qdata, stream);
+        record_cuda_read(swizzled_scales, stream);
+        fusionrt::cuda_ops::nvfp4_dequantize_2d(qdata.const_data_ptr<uint8_t>(),
+            static_cast<const uint8_t*>(swizzled_scales.const_data_ptr()), global_scale,
+            out.data_ptr(), output_dtype, rows, cols, stream.stream());
+    }
+    return out;
+}
+
+at::Tensor nvfp4_linear(const at::Tensor& x, const at::Tensor& w_qdata, const at::Tensor& w_scales_swizzled,
+                       float w_global_scale, const std::optional<at::Tensor>& bias, float x_global_scale,
+                       const std::optional<at::ScalarType>& dtype) {
+    TORCH_CHECK(x.is_cuda() && x.layout() == at::kStrided && x.dim() >= 1,
+                "NVFP4 linear requires a strided CUDA tensor [..., in_features]");
+    const auto x_dtype = activation_dtype(x.scalar_type(), "x");
+    TORCH_CHECK(x_dtype != DType::F32, "NVFP4 linear requires float16 or bfloat16 input");
+    const auto out_dtype = dtype.value_or(x.scalar_type());
+    const auto y_dtype = activation_dtype(out_dtype, "output");
+    const int k = checked_features(x.size(-1), "in_features");
+    const int m = nvfp4_dim(x.numel() / k, "Flattened x row count");
+    TORCH_CHECK(w_qdata.device() == x.device() && w_qdata.dim() == 2,
+                "NVFP4 weights must be a matrix [out_features, in_features / 2] on x.device");
+    const int n = nvfp4_dim(w_qdata.size(0), "out_features");
+    check_packed(w_qdata, n, k / 2);
+    check_swizzled_scales(w_scales_swizzled, x.device(), n, k);
+    TORCH_CHECK(aligned16(w_qdata) && aligned16(w_scales_swizzled), "NVFP4 weights and scales must be 16-byte aligned");
+
+    auto bias_dtype = y_dtype;
+    if (bias) {
+        TORCH_CHECK(bias->layout() == at::kStrided && bias->device() == x.device() &&
+                    bias->dim() == 1 && bias->size(0) == n,
+                    "bias must be a strided tensor with shape [out_features] on x.device");
+        bias_dtype = activation_dtype(bias->scalar_type(), "bias");
+    }
+
+    const c10::cuda::CUDAGuard guard(x.device());
+    auto shape = x.sizes().vec();
+    shape.back() = n;
+    auto out = at::empty(shape, x.options().dtype(out_dtype));
+    if (!out.numel()) return out;
+
+    const auto bytes = fusionrt::cuda_ops::nvfp4_linear_workspace_bytes(m, n, k);
+    TORCH_CHECK(bytes <= std::numeric_limits<int64_t>::max(), "NVFP4 workspace size overflow");
+    auto workspace = at::empty({static_cast<int64_t>(bytes)}, x.options().dtype(at::kByte));
+    TORCH_CHECK(reinterpret_cast<uintptr_t>(workspace.data_ptr()) % 256 == 0,
+                "NVFP4 cuBLASLt workspace must be 256-byte aligned");
+
+    const auto stream = at::cuda::getCurrentCUDAStream(x.device().index());
+    record_cuda_read(x, stream);
+    record_cuda_read(w_qdata, stream);
+    record_cuda_read(w_scales_swizzled, stream);
+    if (bias) record_cuda_read(*bias, stream);
+    const auto input = x.resolve_neg().contiguous();
+    const auto bias_input = bias ? bias->resolve_neg().contiguous() : at::Tensor();
+    fusionrt::cuda_ops::nvfp4_linear(input.const_data_ptr(), x_dtype, w_qdata.const_data_ptr<uint8_t>(),
+        static_cast<const uint8_t*>(w_scales_swizzled.const_data_ptr()), w_global_scale, x_global_scale,
+        bias ? bias_input.const_data_ptr() : nullptr, bias_dtype, out.data_ptr(), y_dtype,
+        m, n, k, workspace.data_ptr(), bytes, stream.stream());
+    C10_CUDA_CHECK(cudaGetLastError());
+    return out;
+}
+
 int64_t repacked_format(int64_t src_format_id, int64_t out_features, int64_t in_features, bool allow_q6_a) {
     const auto src = checked_format(src_format_id);
     const int n = checked_features(out_features, "out_features");
@@ -255,4 +395,15 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("dequantize_weight", &dequantize_weight, "packed_u8"_a, "format_id"_a, "out_features"_a,
           "in_features"_a, "out_dtype"_a, py::call_guard<py::gil_scoped_release>());
     m.def("supported_format_table", &supported_format_table);
+    m.def("nvfp4_device_supported", &fusionrt::cuda_ops::nvfp4_device_supported, "device"_a = 0);
+    m.def("nvfp4_swizzled_scale_bytes", &nvfp4_swizzled_scale_bytes, "rows"_a, "cols"_a);
+    m.def("nvfp4_quantize_2d", &nvfp4_quantize_2d, "x"_a, "global_scale"_a,
+          py::call_guard<py::gil_scoped_release>());
+    m.def("nvfp4_swizzle_scales", &nvfp4_swizzle_scales, "linear_scales"_a,
+          py::call_guard<py::gil_scoped_release>());
+    m.def("nvfp4_dequantize_2d", &nvfp4_dequantize_2d, "qdata"_a, "swizzled_scales"_a,
+          "global_scale"_a, "dtype"_a = at::kFloat, py::call_guard<py::gil_scoped_release>());
+    m.def("nvfp4_linear", &nvfp4_linear, "x"_a, "w_qdata"_a, "w_scales_swizzled"_a,
+          "w_global_scale"_a, "bias"_a = py::none(), "x_global_scale"_a = 0.0f, "dtype"_a = py::none(),
+          py::call_guard<py::gil_scoped_release>());
 }
