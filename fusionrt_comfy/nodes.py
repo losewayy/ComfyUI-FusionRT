@@ -241,7 +241,7 @@ def apply_fusionrt_ops(model: ModelPatcher, strict: bool = False, nvfp4: bool = 
     by_format = Counter()
     has_ggml_linear = False
     has_nvfp4_linear = False
-    supported_formats = frozenset(ops_bridge.supported_formats())
+    supported_formats = frozenset(ops_bridge.FORMAT_IDS)
     with model.use_ejected():
         clone = model.clone()
         for path, module in model.model.named_modules():

@@ -99,11 +99,20 @@ class _WeightCache:
             x_scale is not None and (not math.isfinite(x_scale) or x_scale <= 0)
         ):
             return None
-        self.key = tuple((ref(t) if t is not None else _no_tensor, _version(t)) for t in tensors)
+        # Inference tensors can be edited in place without a version bump.
+        if all(t is None or not t.is_inference() for t in tensors):
+            self.key = tuple((ref(t) if t is not None else _no_tensor, _version(t)) for t in tensors)
         self.scales = w_scale, x_scale
         return self.scales
 
     def packed(self, weight, cacheable):
+        qdata, scales = weight._qdata, weight._params.block_scale
+        swizzled = getattr(weight._params, "swizzled", True)
+        if not cacheable:
+            self.buffers = self.ready = None
+            # VBAR and offload buffers belong to the native cast context.
+            return (qdata, scales) if swizzled and _aligned(qdata) and _aligned(scales) else None
+
         if self.buffers is not None:
             if self.ready is not None:
                 producer, event = self.ready
@@ -112,14 +121,11 @@ class _WeightCache:
                     stream.wait_event(event)
             return self.buffers
 
-        qdata, scales = weight._qdata, weight._params.block_scale
-        swizzled = getattr(weight._params, "swizzled", True)
-        if not cacheable:
-            # VBAR and offload buffers belong to the native cast context.
-            return (qdata, scales) if swizzled and _aligned(qdata) and _aligned(scales) else None
         packed = _aligned_buffer(qdata)
         blocked = (_aligned_buffer(scales) if swizzled
                    else ops_bridge.nvfp4_swizzle_scales(scales.contiguous()))
+        if not self.key:
+            return packed, blocked
         if packed is not qdata or blocked is not scales:
             stream = torch.cuda.current_stream(weight.device)
             self.ready = stream, stream.record_event()

@@ -1,5 +1,6 @@
 """Synthetic DiT kernel conformance with independent GGUF and FP32 references."""
 
+import importlib
 import json
 import os
 import sys
@@ -7,7 +8,7 @@ import unittest
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import gguf
 import numpy as np
@@ -179,6 +180,61 @@ class BridgeTests(unittest.TestCase):
         fallback = {entry["name"]: entry for entry in self.bridge._fallback_format_table()}
         self.assertEqual(fallback, native)
         self.assertEqual(self.bridge.supported_formats(), native)
+
+    def _bridge_with_extension(self, extension):
+        spec = importlib.util.spec_from_file_location("fusionrt_comfy._test_bridge", self.bridge.__file__)
+        bridge = importlib.util.module_from_spec(spec)
+        with patch("importlib.import_module", return_value=extension):
+            spec.loader.exec_module(bridge)
+        return bridge
+
+    def test_extension_without_format_export_keeps_gguf_geometry(self):
+        bridge = self._bridge_with_extension(SimpleNamespace())
+        self.assertTrue(bridge.is_available())
+        self.assertEqual(bridge.GGML_QTYPE_TO_FORMAT[142], "PQ2_0")
+        self.assertEqual(bridge.row_bytes_for("PQ2_0", 256), 68)
+        self.assertEqual(bridge.FORMAT_IDS, {})
+
+    def test_legacy_partial_format_table_keeps_raw_format_when_target_is_missing(self):
+        rows = {row["name"]: row for row in self.bridge._fallback_format_table()}
+        extension = SimpleNamespace(
+            supported_format_table=lambda: [rows["Q6_K"], dict(rows["PQ2_0"], block_bytes=1)],
+            repacked_format=Mock(return_value=rows["Q6_A"]["format_id"]),
+            repack_weight_cpu=Mock(),
+        )
+        bridge = self._bridge_with_extension(extension)
+        self.assertEqual(bridge.FORMAT_IDS, {"Q6_K": rows["Q6_K"]["format_id"]})
+        self.assertEqual(bridge.row_bytes_for("PQ2_0", 256), 68)
+        self.assertEqual(bridge.repacked_format("Q6_K", 32, 256, allow_q6_a=True), "Q6_K")
+        extension.repacked_format.assert_called_once_with(rows["Q6_K"]["format_id"], 32, 256, True)
+        with self.assertRaisesRegex(RuntimeError, "PQ2_0"):
+            bridge.dequantize_weight(torch.empty((1, 34), dtype=torch.uint8), "PQ2_0", 1, 128)
+
+    def test_ambiguous_native_ids_do_not_enable_packed_formats(self):
+        rows = {row["name"]: row for row in self.bridge._fallback_format_table()}
+        extension = SimpleNamespace(supported_formats=lambda: [
+            rows["Q6_K"], dict(rows["Q4_K"], format_id=rows["Q6_K"]["format_id"]), rows["Q8_0"],
+        ])
+        bridge = self._bridge_with_extension(extension)
+        self.assertEqual(bridge.FORMAT_IDS, {"Q8_0": rows["Q8_0"]["format_id"]})
+        self.assertEqual(bridge.row_bytes_for("Q4_K", 256), 144)
+
+    def test_fingerprint_read_error_does_not_log_source_path(self):
+        from errno import EACCES
+
+        bridge = self.bridge
+        source = Path(__file__).resolve().parents[1]
+        private_file = source / "include" / "private.h"
+        with (
+            patch.object(bridge, "fusionrt_build_fingerprint", return_value="git=unknown sha256=123"),
+            patch.object(bridge, "fusionrt_source_dir", return_value=source),
+            patch.object(Path, "is_file", return_value=True),
+            patch.object(bridge, "source_fingerprint", side_effect=PermissionError(EACCES, "Denied", str(private_file))),
+            self.assertLogs(bridge._LOG, "DEBUG") as log,
+        ):
+            bridge._log_build_fingerprint()
+        self.assertNotIn(private_file.name, "\n".join(log.output))
+        self.assertIn("PermissionError", "\n".join(log.output))
 
     def test_repack_dequantizes_bit_exactly(self):
         if not self.bridge.is_available():

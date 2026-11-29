@@ -1,6 +1,7 @@
 """Python entry points for the FusionRT packed-weight extension."""
 
 import logging
+from collections import Counter
 from importlib import import_module
 from operator import index
 
@@ -10,7 +11,7 @@ from ._build_fingerprint import fusionrt_source_dir, source_fingerprint
 
 _LOG = logging.getLogger(__name__)
 
-# Metadata for GGUF inspection when the extension cannot be imported.
+# GGUF geometry remains available even when the extension cannot run a format.
 # FusionRT DType IDs and GGML qtype IDs are distinct, even for the same format.
 # Name, DType ID, GGML ID, logical block size, bytes per block, INT8 MMQ.
 _FALLBACK_FORMATS = (
@@ -50,6 +51,60 @@ def _fallback_format_table():
     ]
 
 
+def _native_format_table(extension, fallback):
+    if extension is None:
+        return {}
+    known_qtypes = {spec["ggml_id"]: name for name, spec in fallback.items() if spec["ggml_id"] is not None}
+    geometry_fields = ("ggml_id", "block_size", "block_bytes")
+
+    for export in ("supported_formats", "supported_format_table"):
+        read_table = getattr(extension, export, None)
+        if not callable(read_table):
+            continue
+        try:
+            rows = read_table()
+        except (RuntimeError, TypeError, ValueError):
+            continue
+        if not isinstance(rows, (list, tuple)):
+            continue
+
+        candidates = []
+        for row in rows:
+            if not isinstance(row, dict) or not {
+                "name", "format_id", "int8_mmq", "repacked_target", *geometry_fields
+            } <= row.keys():
+                continue
+            name, format_id, qtype = row["name"], row["format_id"], row["ggml_id"]
+            target = row["repacked_target"]
+            if (
+                not isinstance(name, str) or not name
+                or type(format_id) is not int or not 0 <= format_id <= 2**31 - 1
+                or (qtype is not None and (type(qtype) is not int or qtype < 0))
+                or any(type(row[key]) is not int or row[key] <= 0 for key in geometry_fields[1:])
+                or type(row["int8_mmq"]) is not bool
+                or (target is not None and not isinstance(target, str))
+                or (name in fallback and any(row[key] != fallback[name][key] for key in geometry_fields))
+                or known_qtypes.get(qtype, name) != name
+            ):
+                continue
+            candidates.append(row)
+
+        names = Counter(row["name"] for row in candidates)
+        ids = Counter(row["format_id"] for row in candidates)
+        qtypes = Counter(row["ggml_id"] for row in candidates if row["ggml_id"] is not None)
+        valid = {
+            row["name"]: row.copy() for row in candidates
+            if names[row["name"]] == ids[row["format_id"]] == 1 and qtypes[row["ggml_id"]] <= 1
+        }
+        if len(valid) != len(rows):
+            _LOG.warning("Ignored invalid or ambiguous FusionRT format table entries.")
+        if valid:
+            return valid
+
+    _LOG.warning("FusionRT extension has no usable packed-weight format table. GGUF parsing metadata remains available.")
+    return {}
+
+
 try:
     _C = import_module("._C", __package__)
 except (ImportError, OSError) as exc:
@@ -58,20 +113,13 @@ except (ImportError, OSError) as exc:
 else:
     _LOAD_ERROR = None
 
-if _C is None:
-    _format_table = _fallback_format_table()
-else:
-    # Older binaries expose the same compiled metadata under the original name.
-    _native_format_table = getattr(_C, "supported_formats", None) or _C.supported_format_table
-    _format_table = _native_format_table()
-
-FORMAT_SPECS: dict[str, dict] = {entry["name"]: entry for entry in _format_table}
+_fallback_specs = {entry["name"]: entry for entry in _fallback_format_table()}
+_native_specs = _native_format_table(_C, _fallback_specs)
+FORMAT_SPECS: dict[str, dict] = _fallback_specs | _native_specs
 GGML_QTYPE_TO_FORMAT: dict[int, str] = {
     spec["ggml_id"]: name for name, spec in FORMAT_SPECS.items() if spec["ggml_id"] is not None
 }
-FORMAT_IDS: dict[str, int] = (
-    {name: spec["format_id"] for name, spec in FORMAT_SPECS.items()} if _C is not None else {}
-)
+FORMAT_IDS: dict[str, int] = {name: spec["format_id"] for name, spec in _native_specs.items()}
 _FORMAT_NAMES = {format_id: name for name, format_id in FORMAT_IDS.items()}
 
 
@@ -104,13 +152,14 @@ def _log_build_fingerprint():
         _LOG.warning("FusionRT extension has no build fingerprint. Rebuild with `python setup.py build_ext --inplace`.")
         return
     _LOG.info("FusionRT compiled build: %s", compiled)
-    source_dir = fusionrt_source_dir()
-    if not (source_dir / "CMakeLists.txt").is_file():
-        return
     try:
+        source_dir = fusionrt_source_dir()
+        if not (source_dir / "CMakeLists.txt").is_file():
+            return
         current = source_fingerprint(source_dir)
     except OSError as exc:
-        _LOG.debug("Could not fingerprint the local FusionRT sources: %s", exc)
+        _LOG.debug("Could not fingerprint the local FusionRT sources (%s, errno %s).",
+                   type(exc).__name__, exc.errno)
         return
     if compiled != current:
         _LOG.warning(
@@ -186,9 +235,21 @@ def supported_formats() -> dict[str, dict]:
     return {name: spec.copy() for name, spec in FORMAT_SPECS.items()}
 
 
+def _native_format_id(storage_format: str) -> int:
+    format_id = FORMAT_IDS.get(storage_format)
+    if format_id is None:
+        raise RuntimeError(f"FusionRT extension does not advertise weight format {storage_format}.")
+    return format_id
+
+
 def repacked_format(src_format: str, out_features: int, in_features: int, allow_q6_a: bool = False) -> str:
-    dst_id = _require_extension().repacked_format(FORMAT_IDS[src_format], out_features, in_features, allow_q6_a)
-    return _FORMAT_NAMES[dst_id]
+    native = _require_extension()
+    src_id = _native_format_id(src_format)
+    select = getattr(native, "repacked_format", None)
+    if not callable(select) or not callable(getattr(native, "repack_weight_cpu", None)):
+        return src_format
+    dst_id = select(src_id, out_features, in_features, allow_q6_a)
+    return _FORMAT_NAMES.get(dst_id, src_format) if type(dst_id) is int else src_format
 
 
 def repack_weight_cpu(
@@ -201,9 +262,9 @@ def repack_weight_cpu(
 ) -> tuple[torch.Tensor, str]:
     if dst_format is None:
         dst_format = repacked_format(src_format, out_features, in_features, allow_q6_a)
-    packed = _require_extension().repack_weight_cpu(
-        src_u8, FORMAT_IDS[src_format], out_features, in_features, FORMAT_IDS[dst_format]
-    )
+    native = _require_extension()
+    src_id, dst_id = _native_format_id(src_format), _native_format_id(dst_format)
+    packed = native.repack_weight_cpu(src_u8, src_id, out_features, in_features, dst_id)
     return packed, dst_format
 
 
@@ -214,7 +275,9 @@ def quantized_linear(
     out_features: int,
     storage_format: str,
 ) -> torch.Tensor:
-    return _require_extension().quantized_linear(x, packed_weight, bias, out_features, FORMAT_IDS[storage_format])
+    native = _require_extension()
+    format_id = _native_format_id(storage_format)
+    return native.quantized_linear(x, packed_weight, bias, out_features, format_id)
 
 
 def dequantize_weight(
@@ -224,7 +287,9 @@ def dequantize_weight(
     in_features: int,
     dtype: torch.dtype = torch.float32,
 ) -> torch.Tensor:
-    return _require_extension().dequantize_weight(packed_weight, FORMAT_IDS[storage_format], out_features, in_features, dtype)
+    native = _require_extension()
+    format_id = _native_format_id(storage_format)
+    return native.dequantize_weight(packed_weight, format_id, out_features, in_features, dtype)
 
 
 def nvfp4_device_supported(device: torch.device | str | int | None = None) -> bool:

@@ -51,10 +51,16 @@ _MAX_CUDA_OUT = _MAX_CUDA_IN - 127
 
 @dataclass(frozen=True)
 class FusionRTGGUFParams:
-    orig_shape: tuple[int, int]
+    orig_shape: tuple[int, ...]
     orig_dtype: torch.dtype
     storage_format: str
     row_bytes: int
+    is_transposed: bool = False
+
+    @property
+    def weight_shape(self) -> tuple[int, int]:
+        rows, cols = self.orig_shape[-2:]
+        return (cols, rows) if self.is_transposed else (rows, cols)
 
     def to_device(self, device: torch.device) -> FusionRTGGUFParams:
         return self.clone()
@@ -68,6 +74,7 @@ class FusionRTGGUFParams:
             or self.orig_shape != src.orig_shape
             or self.storage_format != src.storage_format
             or self.row_bytes != src.row_bytes
+            or self.is_transposed != src.is_transposed
         ):
             raise ValueError("Incompatible FusionRT packed weight copy.")
 
@@ -81,11 +88,12 @@ class FusionRTGGUFLayout(QuantizedLayout):
 
     @classmethod
     def dequantize(cls, qdata, params):
-        out_features, in_features = params.orig_shape
+        out_features, in_features = params.weight_shape
         source = qdata if qdata.device.type in ("cuda", "cpu") else qdata.cpu()
-        return ops_bridge.dequantize_weight(
+        matrix = ops_bridge.dequantize_weight(
             source, params.storage_format, out_features, in_features, params.orig_dtype
         ).to(device=qdata.device)
+        return matrix.t().expand(params.orig_shape) if params.is_transposed else matrix
 
     @classmethod
     def get_plain_tensors(cls, qtensor):
@@ -129,16 +137,17 @@ def is_fusionrt_tensor(t) -> bool:
 
 
 def _can_run_packed(input, weight):
+    out_features, in_features = weight.params.weight_shape
     return (
         input.is_cuda
         and weight.device == input.device
         and input.dtype in _LINEAR_DTYPES
         and input.layout == torch.strided
         and input.ndim > 0
-        and input.shape[-1] == weight.shape[1]
-        and weight.shape[0] <= _MAX_CUDA_OUT
-        and weight.shape[1] <= _MAX_CUDA_IN
-        and input.numel() // weight.shape[1] <= _MAX_CUDA_IN
+        and input.shape[-1] == in_features
+        and out_features <= _MAX_CUDA_OUT
+        and in_features <= _MAX_CUDA_IN
+        and input.numel() // in_features <= _MAX_CUDA_IN
         and weight.params.storage_format in ops_bridge.FORMAT_IDS
         and ops_bridge.is_cuda_device_supported(input.device)
     )
@@ -150,8 +159,16 @@ def _aligned_packed_bytes(qdata: torch.Tensor) -> torch.Tensor:
     return qdata if qdata.data_ptr() % 16 == 0 else qdata.clone()
 
 
+def _packed_linear(input, weight, bias):
+    return ops_bridge.quantized_linear(
+        input, _aligned_packed_bytes(weight._qdata), bias, weight.params.weight_shape[0], weight.params.storage_format
+    )
+
+
 def _dequantized_linear(input, weight, bias):
     params = weight.params
+    if params.is_transposed:
+        return F.linear(input, weight.dequantize().to(device=input.device, dtype=input.dtype), bias)
     out_features, in_features = params.orig_shape
     qdata = weight._qdata
     if qdata.device.type not in ("cuda", "cpu"):
@@ -175,11 +192,93 @@ def _layout_linear(_first_arg, args, kwargs):
         if isinstance(weight, QuantizedTensor):
             weight = weight.dequantize()
         return F.linear(input, weight, bias)
-    if _can_run_packed(input, weight):
-        return ops_bridge.quantized_linear(
-            input, _aligned_packed_bytes(weight._qdata), bias, weight.shape[0], weight.params.storage_format
-        )
+    if not weight.params.is_transposed and _can_run_packed(input, weight):
+        return _packed_linear(input, weight, bias)
     return _dequantized_linear(input, weight, bias)
+
+
+def _packed_view(weight, shape, strides, *, transposed):
+    params = replace(weight.params, orig_shape=tuple(shape), is_transposed=transposed)
+    view = torch.Tensor._make_wrapper_subclass(
+        QuantizedTensor, shape, strides=strides, dtype=weight.dtype, device=weight.device,
+    )
+    QuantizedTensor.__init__(view, weight._qdata, _LAYOUT_NAME, params)
+    return view
+
+
+@register_layout_op(torch.ops.aten.t.default, FusionRTGGUFLayout)
+def _layout_t(weight, args, kwargs):
+    if weight.ndim != 2:
+        return weight.dequantize().t()
+    return _packed_view(weight, weight.shape[::-1], weight.stride()[::-1],
+                        transposed=not weight.params.is_transposed)
+
+
+def _layout_batch_view(op, weight, args, kwargs):
+    if weight.params.is_transposed:
+        # matmul expands a shared RHS before bmm when the activation cannot be flattened.
+        meta = torch.empty_strided(weight.shape, weight.stride(), device="meta", dtype=weight.dtype)
+        view = op(meta, *args[1:], **kwargs)
+        if (
+            view.shape[-2:] == weight.shape[-2:]
+            and all(size == 1 or stride == 0 for size, stride in zip(view.shape[:-2], view.stride()[:-2]))
+        ):
+            return _packed_view(weight, view.shape, view.stride(), transposed=True)
+    return op(weight.dequantize(), *args[1:], **kwargs)
+
+
+@register_layout_op(torch.ops.aten.expand.default, FusionRTGGUFLayout)
+def _layout_expand(weight, args, kwargs):
+    return _layout_batch_view(torch.ops.aten.expand.default, weight, args, kwargs)
+
+
+@register_layout_op(torch.ops.aten.view.default, FusionRTGGUFLayout)
+def _layout_view(weight, args, kwargs):
+    return _layout_batch_view(torch.ops.aten.view.default, weight, args, kwargs)
+
+
+def _dense_op(op, args, kwargs):
+    return op(*(arg.dequantize() if isinstance(arg, QuantizedTensor) else arg for arg in args), **kwargs)
+
+
+def _can_run_matmul(input, weight, ndim):
+    return (
+        is_fusionrt_tensor(weight) and weight.params.is_transposed
+        and input.ndim == weight.ndim == ndim and input.shape[:-2] == weight.shape[:-2]
+        and not isinstance(input, QuantizedTensor) and input.dtype == weight.dtype
+        and not (torch.is_grad_enabled() and (input.requires_grad or weight.requires_grad))
+        and _can_run_packed(input, weight)
+    )
+
+
+@register_layout_op(torch.ops.aten.mm.default, FusionRTGGUFLayout)
+def _layout_mm(_first_arg, args, kwargs):
+    input, weight = args[:2]
+    if kwargs.get("out_dtype") is None and _can_run_matmul(input, weight, 2):
+        return _packed_linear(input, weight, None)
+    return _dense_op(torch.ops.aten.mm.default, args, kwargs)
+
+
+@register_layout_op(torch.ops.aten.addmm.default, FusionRTGGUFLayout)
+def _layout_addmm(_first_arg, args, kwargs):
+    bias, input, weight = args[:3]
+    if (
+        kwargs.get("alpha", 1) == kwargs.get("beta", 1) == 1 and kwargs.get("out_dtype") is None
+        and _can_run_matmul(input, weight, 2)
+        and not isinstance(bias, QuantizedTensor) and bias.shape == (weight.shape[-1],)
+        and bias.dtype == input.dtype and bias.device == input.device and bias.layout == torch.strided
+        and not (torch.is_grad_enabled() and bias.requires_grad)
+    ):
+        return _packed_linear(input, weight, bias)
+    return _dense_op(torch.ops.aten.addmm.default, args, kwargs)
+
+
+@register_layout_op(torch.ops.aten.bmm.default, FusionRTGGUFLayout)
+def _layout_bmm(_first_arg, args, kwargs):
+    input, weight = args[:2]
+    if kwargs.get("out_dtype") is None and _can_run_matmul(input, weight, 3):
+        return _packed_linear(input, weight, None)
+    return _dense_op(torch.ops.aten.bmm.default, args, kwargs)
 
 
 class FusionRTOps(ops.manual_cast):
@@ -263,10 +362,8 @@ class FusionRTOps(ops.manual_cast):
                 self, input=None, dtype=self.weight.dtype, device=input.device,
                 bias_dtype=input.dtype, offloadable=True,
             ) as (weight, bias):
-                if _can_run_packed(input, weight):
-                    return ops_bridge.quantized_linear(
-                        input, _aligned_packed_bytes(weight._qdata), bias, self.out_features, weight.params.storage_format
-                    )
+                if not weight.params.is_transposed and _can_run_packed(input, weight):
+                    return _packed_linear(input, weight, bias)
                 return _dequantized_linear(input, weight, bias)
 
         def forward(self, input):
@@ -343,7 +440,7 @@ class FusionRTLoRABypassManager:
             if (
                 tensor_class is None
                 or not nodes._get_apply_injection(patcher)
-                or not nodes._raw_ggml_weight(module, tensor_class, ops_bridge, ops_bridge.supported_formats())
+                or not nodes._raw_ggml_weight(module, tensor_class, ops_bridge, ops_bridge.FORMAT_IDS)
                 or not nodes._dense_bias(module)[0]
                 or nodes._has_ggml_patches(patcher, path, module)
             ):

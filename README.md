@@ -21,6 +21,8 @@ Link or clone into `ComfyUI/custom_nodes/ComfyUI-FusionRT`, activate ComfyUI's P
 python setup.py build_ext --inplace
 ```
 
+CMake keeps a separate ops build cache for each resolved `FUSIONRT_DIR` under `build/fusionrt-ops/`. Rebuild and restart ComfyUI after switching source checkouts.
+
 `FUSIONRT_CUDA_ARCHITECTURES` defaults to `native` (`sm_80+`). Mostly tested on Windows with Python 3.12, PyTorch `2.11.0+cu130`, MSVC, and CUDA `sm_120`. Packed models do not support checkpoint export via `Model Save`.
 
 ## Test

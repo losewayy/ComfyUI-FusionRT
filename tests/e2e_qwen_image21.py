@@ -74,7 +74,7 @@ def parse_args(argv):
     for name in ("gguf", "text_encoder", "vae"):
         path = (args.comfyui_dir / getattr(args, name)).resolve()
         if not path.is_file():
-            parser.error(f"checkpoint not found: {path}")
+            parser.error(f"checkpoint not found for --{name.replace('_', '-')}")
         setattr(args, name, path)
     return args
 
@@ -320,9 +320,6 @@ def main(argv=None):
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", handlers=[
         logging.StreamHandler(), file_log,
     ])
-    file_log.handle(logging.LogRecord(
-        __name__, logging.INFO, __file__, 0, "Arguments: %r", (vars(args),), None,
-    ))
     logging.info("Qwen-Image-2.1 %s (%d round%s)", "smoke test" if args.repeats == 1 else "benchmark",
                  args.repeats, "" if args.repeats == 1 else "s")
     nodes = load_nodes(args.comfyui_dir, args.out_dir)
@@ -347,6 +344,7 @@ def main(argv=None):
     vae_name = model_filename("vae", args.vae)
     report = {
         "device": torch.cuda.get_device_name(), "torch": torch.__version__, "comfyui": comfy_version,
+        "fusionrt_build_fingerprint": bridge.fusionrt_build_fingerprint(),
         "comfy_kitchen": version("comfy-kitchen"), "comfy_aimdo": version("comfy-aimdo"),
         "nodes": {name: cls[name].RELATIVE_PYTHON_MODULE for name in (*FUSION_NODES, "UnetLoaderGGUF", "TextEncodeQwenImage21")},
         "inputs": {key: getattr(args, key) for key in ("resolution", "steps", "seed", "cfg", "q6_a", "reserve_vram")},
@@ -476,7 +474,7 @@ def main(argv=None):
         report["status"] = "failed"
         report["failure_stage"] = stage
         save_report()
-        logging.exception("Benchmark failed")
+        logging.error("Benchmark failed during %s", stage)
         raise
     finally:
         unload_models()

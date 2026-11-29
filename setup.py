@@ -1,3 +1,4 @@
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -75,10 +76,12 @@ class FusionRTBuildExtension(BuildExtension):
                 raise RuntimeError("Run the build from an x64 Visual Studio Developer Command Prompt (vcvars64.bat)")
             os.environ.setdefault("DISTUTILS_USE_SDK", "1")
 
-        build_dir = ROOT / "build" / "fusionrt-ops"
+        cache_key = hashlib.sha256(os.fsencode(os.path.normcase(FUSIONRT_DIR))).hexdigest()[:16]
+        cache_root = ROOT / "build" / "fusionrt-ops"
+        build_dir = cache_root / cache_key
         nvcc = Path(CUDA_HOME) / "bin" / ("nvcc.exe" if WINDOWS else "nvcc")
         if not nvcc.is_file():
-            raise RuntimeError(f"CUDA compiler not found at {nvcc}")
+            raise RuntimeError("CUDA compiler not found under the configured CUDA Toolkit.")
         configure = [
             "cmake", "-S", str(FUSIONRT_DIR), "-B", str(build_dir), "-G", "Ninja",
             "-DCMAKE_BUILD_TYPE=Release", f"-DCMAKE_CUDA_ARCHITECTURES={CUDA_ARCHITECTURES}",
@@ -99,22 +102,26 @@ class FusionRTBuildExtension(BuildExtension):
 
         if _fingerprint["source_fingerprint"](FUSIONRT_DIR) != fingerprint:
             raise RuntimeError("FusionRT sources changed during the build. Run build_ext again.")
-        header = build_dir / "fusionrt_build_fingerprint.h"
-        header_content = f'#define FUSIONRT_BUILD_FINGERPRINT "{fingerprint}"\n'.encode("ascii")
+        # The binding's output path is shared across CMake caches. Update its
+        # dependency even when switching back to an older, already-built archive.
+        header = cache_root / "fusionrt_build_fingerprint.h"
+        header_content = (
+            f'// CMake cache: {cache_key}\n#define FUSIONRT_BUILD_FINGERPRINT "{fingerprint}"\n'
+        ).encode("ascii")
         if not header.is_file() or header.read_bytes() != header_content:
             header.write_bytes(header_content)
 
         library = build_dir / ("fusionrt_ops.lib" if WINDOWS else "libfusionrt_ops.a")
         for extension in self.extensions:
             extension.extra_objects.append(str(library))
-            extension.include_dirs.append(str(build_dir))
+            extension.include_dirs.append(str(cache_root))
             extension.depends.extend((str(library), str(header)))
         super().build_extensions()
 
 
 if not all((FUSIONRT_DIR / path).is_file() for path in ("CMakeLists.txt", "include/fusionrt/dit_ops.h")):
-    raise RuntimeError(f"Set FUSIONRT_DIR to a compatible FusionRT checkout containing CMakeLists.txt "
-                       f"and include/fusionrt/dit_ops.h (looked in {FUSIONRT_DIR}).")
+    raise RuntimeError("Set FUSIONRT_DIR to a compatible FusionRT checkout containing CMakeLists.txt "
+                       "and include/fusionrt/dit_ops.h.")
 if CUDA_HOME is None:
     raise RuntimeError("Build with the host's CUDA-enabled PyTorch and set CUDA_PATH or CUDA_HOME to the CUDA Toolkit")
 CUDA_ARCHITECTURES, ARCH_MACROS = cuda_architectures(os.environ.get("FUSIONRT_CUDA_ARCHITECTURES", "native"))

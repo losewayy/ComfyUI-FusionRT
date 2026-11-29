@@ -231,8 +231,8 @@ def main(argv=None):
         parser.error(ops_bridge.cuda_device_unsupported_reason(device))
     try:
         addon = load_baseline(root or Path(), args.require_comfyui_gguf)
-    except FileNotFoundError as exc:
-        parser.error(f"ComfyUI-GGUF dequant.py not found at {exc}")
+    except FileNotFoundError:
+        parser.error("ComfyUI-GGUF dequant.py was not found. Check the ComfyUI checkout and the add-on installation.")
     cases = [case for case in CASES if case.name in args.case] if args.case else CASES[1:]
     rows, skipped = [], []
     torch.cuda.init()
@@ -251,6 +251,7 @@ def main(argv=None):
         print(f"Skipped {item['case']} {item['format']}: {item['reason']}", file=sys.stderr)
     if args.json:
         report = {"device": torch.cuda.get_device_name(device), "torch": torch.__version__,
+                  "fusionrt_build_fingerprint": ops_bridge.fusionrt_build_fingerprint(),
                   "memory": "PyTorch CUDA process peaks measured with one route's weights resident at a time.",
                   "warmup": args.warmup, "repeats": args.repeats, "results": rows, "skipped": skipped}
         args.json.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")

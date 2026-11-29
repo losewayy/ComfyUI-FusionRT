@@ -6,7 +6,7 @@ import os
 import sys
 import tempfile
 import unittest
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest import mock
@@ -136,6 +136,47 @@ class PackedWrapperTests(ComfyTestCase):
             torch.testing.assert_close(model(x), expected)
         self.assert_packed(model, raw, self.cpu)
 
+    @torch.inference_mode()
+    def test_functional_linear_keeps_packed_weight_through_aten_decomposition(self):
+        raw = numerics.make_raw_weight("Q6_K", 3, 256)
+        dense = numerics.gguf_weight_fp32(raw, "Q6_K")
+        for dtype in numerics.DTYPES:
+            weight = self.quant.make_packed_tensor(raw, dense.shape, dtype, "Q6_K")
+            matrix = torch.randn(2, 256, dtype=dtype)
+            batch = torch.randn(3, 2, 256, dtype=dtype).transpose(0, 1)
+            for x in (matrix[0], matrix, batch.contiguous(), batch, batch.unsqueeze(1).expand(-1, 2, -1, -1)):
+                for bias in (None, torch.randn(3, dtype=dtype)):
+                    with self.subTest(dtype=dtype, shape=x.shape, strides=x.stride(), bias=bias is not None):
+                        with (
+                            mock.patch.object(self.quant, "_can_run_packed", return_value=True),
+                            mock.patch.object(self.bridge, "dequantize_weight", side_effect=AssertionError("dequantized weight")),
+                            mock.patch.object(self.bridge, "quantized_linear",
+                                              side_effect=lambda a, _w, b, _n, _fmt: F.linear(a, dense.to(dtype), b)) as packed,
+                        ):
+                            actual = F.linear(x, weight, bias)
+                        torch.testing.assert_close(actual, F.linear(x, dense.to(dtype), bias))
+                        packed.assert_called_once()
+                        self.assertEqual(packed.call_args.args[-2:], (3, "Q6_K"))
+                        self.assertEqual(packed.call_args.args[1].data_ptr(), raw.data_ptr())
+
+    def test_functional_linear_and_non_linear_addmm_keep_dense_fallback(self):
+        raw = numerics.make_raw_weight("Q6_K", 3, 256)
+        dense = numerics.gguf_weight_fp32(raw, "Q6_K")
+        weight = self.quant.make_packed_tensor(raw, dense.shape, torch.float32, "Q6_K")
+        x = torch.randn(3, 2, 256).transpose(0, 1)
+        bias = torch.randn(3)
+        with (
+            mock.patch.object(self.bridge, "dequantize_weight", return_value=dense),
+            mock.patch.object(self.bridge, "quantized_linear", side_effect=AssertionError("packed dispatch")),
+        ):
+            torch.testing.assert_close(F.linear(x, weight, bias), F.linear(x, dense, bias))
+            torch.testing.assert_close(weight.t().dequantize(), dense.t())
+            with mock.patch.object(self.quant, "_can_run_packed", return_value=True):
+                torch.testing.assert_close(
+                    torch.addmm(bias, x[0], weight.t(), alpha=2, beta=3),
+                    torch.addmm(bias, x[0], dense.t(), alpha=2, beta=3),
+                )
+
     def test_public_lora_loader_rejects_dora_without_mutation(self):
         from fusionrt_comfy import loader
 
@@ -173,7 +214,80 @@ class PackedWrapperTests(ComfyTestCase):
         self.assert_packed(model, raw, self.cpu)
 
 
+class Nvfp4CacheTests(ComfyTestCase):
+    def test_inference_scales_are_reread_before_the_linear_call(self):
+        from fusionrt_comfy import nvfp4
+
+        cache = nvfp4._WeightCache()
+        with torch.inference_mode():
+            params = SimpleNamespace(scale=torch.tensor(0.5), block_scale=torch.ones(512, dtype=torch.uint8))
+            weight = torch.empty(())
+            weight._params = params
+            weight._qdata = torch.zeros(16, 16, dtype=torch.uint8)
+            module = SimpleNamespace(input_scale=torch.tensor(0.25))
+            x = torch.ones(2, 32, dtype=torch.float16)
+            geometry = (16, 32, 32)
+            with (
+                mock.patch.object(self.ops, "CastBiasWeightContext", return_value=nullcontext((weight, None))),
+                mock.patch.object(self.bridge, "nvfp4_linear_fp16", return_value=x[:, :16]) as linear,
+            ):
+                nvfp4._linear(module, x, weight, geometry, cache, dynamic=False)
+                self.assertEqual(linear.call_args.args[-2:], (0.5, 0.25))
+                module.input_scale.fill_(0.125)
+                params.scale.fill_(0.75)
+                nvfp4._linear(module, x, weight, geometry, cache, dynamic=False)
+                self.assertEqual(linear.call_args.args[-2:], (0.75, 0.125))
+                module.input_scale.zero_()
+                self.assertIsNone(nvfp4._linear(module, x, weight, geometry, cache, dynamic=False))
+                self.assertEqual(linear.call_count, 2)
+
+    def test_inference_packed_copies_are_rebuilt_after_in_place_writes(self):
+        from fusionrt_comfy.nvfp4 import _WeightCache
+
+        cache = _WeightCache()
+        with (
+            torch.inference_mode(),
+            mock.patch.object(self.bridge, "nvfp4_swizzle_scales", side_effect=lambda scales: scales.clone()) as swizzle,
+            mock.patch.object(torch.cuda, "current_stream") as mocked_stream,
+        ):
+            params = SimpleNamespace(scale=torch.tensor(1.0), block_scale=torch.ones(16, 2, dtype=torch.uint8),
+                                     swizzled=False)
+            qdata = torch.zeros(16 * 16 + 1, dtype=torch.uint8)[1:].view(16, 16)
+            weight = torch.empty(())
+            weight._params, weight._qdata = params, qdata
+            cache.refresh(weight, None)
+            first = cache.packed(weight, cacheable=True)
+            qdata.fill_(7)
+            params.block_scale.fill_(2)
+            cache.refresh(weight, None)
+            second = cache.packed(weight, cacheable=True)
+        self.assertEqual(first[0][0, 0].item(), 0)
+        self.assertEqual(first[1][0, 0].item(), 1)
+        self.assertEqual(second[0][0, 0].item(), 7)
+        self.assertEqual(second[1][0, 0].item(), 2)
+        self.assertEqual(swizzle.call_count, 2)
+        mocked_stream.assert_not_called()
+
+
 class LoaderRegressionTests(ComfyTestCase):
+    def test_loader_uses_gguf_decoder_for_format_absent_from_native_table(self):
+        from fusionrt_comfy import loader
+
+        raw = numerics.make_raw_weight("Q6_K", 3, 256)
+        key = "transformer_blocks.0.attn.to_q.weight"
+        info = SimpleNamespace(name=key, qtype=14, format_name="Q6_K", shape=(3, 256),
+                               storage_shape=(3, 256), row_bytes=210)
+        report = loader.LoadReport()
+        with (
+            mock.patch.object(loader, "FORMAT_IDS", {}),
+            mock.patch.object(loader, "repacked_format", side_effect=AssertionError("native repack selection")),
+            mock.patch.object(loader, "dequantize_weight", side_effect=AssertionError("native dequantization")),
+        ):
+            state = loader._materialize(SimpleNamespace(read_tensor=lambda _: raw), {key: info},
+                                        "qwen_image", torch.float32, report, repack=True, allow_q6_a=True)
+        torch.testing.assert_close(state[key], numerics.gguf_weight_fp32(raw, "Q6_K"))
+        self.assertEqual(report.dense_fallback, 1)
+
     def test_clip_node_passes_optional_projector_and_connector(self):
         from fusionrt_comfy import loader, nodes
 

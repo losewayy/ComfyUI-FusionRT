@@ -513,8 +513,9 @@ def _materialize(reader, entries, family, dtype, report, repack, allow_q6_a, tex
                 report._record("native_dense", info.format_name)
                 continue
 
-            eligible = len(info.shape) == 2 and info.shape == info.storage_shape and is_eligible_packed_linear(
-                key, info.format_name, *info.shape, family, text_encoder=text_encoder,
+            eligible = (
+                info.format_name in FORMAT_IDS and len(info.shape) == 2 and info.shape == info.storage_shape
+                and is_eligible_packed_linear(key, info.format_name, *info.shape, family, text_encoder=text_encoder)
             )
             raw = reader.read_tensor(info)
             if eligible:
