@@ -1,14 +1,19 @@
 """Python entry points for the FusionRT packed-weight extension."""
 
+import logging
 from importlib import import_module
 from operator import index
 
 import torch
 
+from ._build_fingerprint import fusionrt_source_dir, source_fingerprint
 
+_LOG = logging.getLogger(__name__)
+
+# Metadata for GGUF inspection when the extension cannot be imported.
 # FusionRT DType IDs and GGML qtype IDs are distinct, even for the same format.
 # Name, DType ID, GGML ID, logical block size, bytes per block, INT8 MMQ.
-_FORMATS = (
+_FALLBACK_FORMATS = (
     ("Q4_0",     4,   2,  32,  18, False),
     ("Q4_1",     7,   3,  32,  20, False),
     ("Q8_0",     3,   8,  32,  34, False),
@@ -35,17 +40,15 @@ _FORMATS = (
     ("PTQ1_0",  29, 143, 128,  28, True),
 )
 
-FORMAT_IDS: dict[str, int] = {name: format_id for name, format_id, *_ in _FORMATS}
-GGML_QTYPE_TO_FORMAT: dict[int, str] = {
-    ggml_id: name for name, _, ggml_id, *_ in _FORMATS if ggml_id is not None
-}
-FORMAT_SPECS: dict[str, dict] = {
-    name: dict(format_id=format_id, ggml_id=ggml_id, block_size=block_size,
-               block_bytes=block_bytes, int8_mmq=int8_mmq)
-    for name, format_id, ggml_id, block_size, block_bytes, int8_mmq in _FORMATS
-}
-_FORMAT_NAMES = {format_id: name for name, format_id in FORMAT_IDS.items()}
-_REPACK_TARGETS = {"Q4_0": "Q4_A", "Q8_0": "Q8_A", "Q4_K": "Q4_KA", "Q6_K": "Q6_A"}
+
+def _fallback_format_table():
+    repack_targets = {"Q4_0": "Q4_A", "Q8_0": "Q8_A", "Q4_K": "Q4_KA", "Q6_K": "Q6_A"}
+    return [
+        dict(name=name, format_id=format_id, ggml_id=ggml_id, block_size=block_size,
+             block_bytes=block_bytes, int8_mmq=int8_mmq, repacked_target=repack_targets.get(name))
+        for name, format_id, ggml_id, block_size, block_bytes, int8_mmq in _FALLBACK_FORMATS
+    ]
+
 
 try:
     _C = import_module("._C", __package__)
@@ -54,6 +57,22 @@ except (ImportError, OSError) as exc:
     _LOAD_ERROR = str(exc)
 else:
     _LOAD_ERROR = None
+
+if _C is None:
+    _format_table = _fallback_format_table()
+else:
+    # Older binaries expose the same compiled metadata under the original name.
+    _native_format_table = getattr(_C, "supported_formats", None) or _C.supported_format_table
+    _format_table = _native_format_table()
+
+FORMAT_SPECS: dict[str, dict] = {entry["name"]: entry for entry in _format_table}
+GGML_QTYPE_TO_FORMAT: dict[int, str] = {
+    spec["ggml_id"]: name for name, spec in FORMAT_SPECS.items() if spec["ggml_id"] is not None
+}
+FORMAT_IDS: dict[str, int] = (
+    {name: spec["format_id"] for name, spec in FORMAT_SPECS.items()} if _C is not None else {}
+)
+_FORMAT_NAMES = {format_id: name for name, format_id in FORMAT_IDS.items()}
 
 
 def row_bytes_for(storage_format: str, in_features: int) -> int:
@@ -71,6 +90,38 @@ def is_available() -> bool:
 
 def load_error() -> str | None:
     return _LOAD_ERROR
+
+
+def fusionrt_build_fingerprint() -> str | None:
+    """Identify the FusionRT sources compiled into the loaded extension."""
+    fingerprint = getattr(_C, "fusionrt_build_fingerprint", None)
+    return fingerprint() if fingerprint is not None else None
+
+
+def _log_build_fingerprint():
+    compiled = fusionrt_build_fingerprint()
+    if compiled is None:
+        _LOG.warning("FusionRT extension has no build fingerprint. Rebuild with `python setup.py build_ext --inplace`.")
+        return
+    _LOG.info("FusionRT compiled build: %s", compiled)
+    source_dir = fusionrt_source_dir()
+    if not (source_dir / "CMakeLists.txt").is_file():
+        return
+    try:
+        current = source_fingerprint(source_dir)
+    except OSError as exc:
+        _LOG.debug("Could not fingerprint the local FusionRT sources: %s", exc)
+        return
+    if compiled != current:
+        _LOG.warning(
+            "FusionRT extension build (%s) differs from local sources (%s). "
+            "Rebuild with `python setup.py build_ext --inplace` and restart ComfyUI.",
+            compiled, current,
+        )
+
+
+if _C is not None:
+    _log_build_fingerprint()
 
 
 def _require_extension():
@@ -132,12 +183,7 @@ def cuda_device_unsupported_reason(device=None) -> str:
 
 
 def supported_formats() -> dict[str, dict]:
-    if _C is None:
-        return {
-            name: dict(spec, name=name, repacked_target=_REPACK_TARGETS.get(name))
-            for name, spec in FORMAT_SPECS.items()
-        }
-    return {entry["name"]: entry for entry in _C.supported_format_table()}
+    return {name: spec.copy() for name, spec in FORMAT_SPECS.items()}
 
 
 def repacked_format(src_format: str, out_features: int, in_features: int, allow_q6_a: bool = False) -> str:

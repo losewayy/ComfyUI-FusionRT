@@ -1,6 +1,7 @@
 import os
 from pathlib import Path
 import re
+import runpy
 import shlex
 import subprocess
 import sys
@@ -12,7 +13,9 @@ from torch.utils.cpp_extension import CUDA_HOME, BuildExtension, CUDAExtension
 
 
 ROOT = Path(__file__).resolve().parent
-FUSIONRT_DIR = Path(os.environ.get("FUSIONRT_DIR", ROOT.parent / "fusionrt")).resolve()
+# Read the helper without importing the ComfyUI plugin into the build process.
+_fingerprint = runpy.run_path(str(ROOT / "fusionrt_comfy" / "_build_fingerprint.py"))
+FUSIONRT_DIR = _fingerprint["fusionrt_source_dir"]()
 WINDOWS = os.name == "nt"
 if WINDOWS and len(getattr(_cpp_ext, "SUBPROCESS_DECODE_ARGS", ())) == 1:
     # Localized MSVC banners can emit non-UTF8 bytes under UTF-8 Windows code pages.
@@ -84,6 +87,7 @@ class FusionRTBuildExtension(BuildExtension):
         ]
         if WINDOWS:
             configure.append("-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL")
+        fingerprint = _fingerprint["source_fingerprint"](FUSIONRT_DIR)
         subprocess.run(configure, check=True)
 
         build_env = os.environ.copy()
@@ -93,10 +97,18 @@ class FusionRTBuildExtension(BuildExtension):
             check=True, env=build_env,
         )
 
+        if _fingerprint["source_fingerprint"](FUSIONRT_DIR) != fingerprint:
+            raise RuntimeError("FusionRT sources changed during the build. Run build_ext again.")
+        header = build_dir / "fusionrt_build_fingerprint.h"
+        header_content = f'#define FUSIONRT_BUILD_FINGERPRINT "{fingerprint}"\n'.encode("ascii")
+        if not header.is_file() or header.read_bytes() != header_content:
+            header.write_bytes(header_content)
+
         library = build_dir / ("fusionrt_ops.lib" if WINDOWS else "libfusionrt_ops.a")
         for extension in self.extensions:
             extension.extra_objects.append(str(library))
-            extension.depends.append(str(library))
+            extension.include_dirs.append(str(build_dir))
+            extension.depends.extend((str(library), str(header)))
         super().build_extensions()
 
 

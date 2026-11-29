@@ -657,6 +657,29 @@ class CudaLifecycleTests(ComfyTestCase):
                 torch.testing.assert_close(layer(x), expected[path], rtol=0, atol=0)
         torch.testing.assert_close(x, x_before, rtol=0, atol=0)
 
+    def test_legacy_apply_copies_misaligned_resident_packed_view(self):
+        from fusionrt_comfy.nodes import apply_fusionrt_ops
+
+        layer = self.make_legacy_linear()
+        raw = layer.weight.as_subclass(torch.Tensor)
+        view = torch.empty(raw.numel() + 2, dtype=torch.uint8, device=self.device)[2:].view_as(raw)
+        view.copy_(raw)
+        layer.weight = nn.Parameter(type(layer.weight)(
+            view, tensor_type=layer.weight.tensor_type, tensor_shape=layer.weight.shape, patches=[],
+        ), requires_grad=False)
+        self.assertEqual(layer.weight.data_ptr() % 16, 2)
+
+        x = self.exact_x()
+        expected = self.bridge.quantized_linear(x, view.clone(), None, layer.out_features, "Q6_K")
+        model = nn.ModuleDict({"proj": layer})
+        branch, _ = apply_fusionrt_ops(self.make_patcher(model, fusionrt=False), strict=True)
+        with mock.patch.object(layer, "forward_ggml_cast_weights", side_effect=AssertionError("dense fallback")):
+            branch.inject_model()
+            try:
+                torch.testing.assert_close(layer(x), expected, rtol=0, atol=0)
+            finally:
+                branch.eject_model()
+
     def test_legacy_apply_uses_packed_forward_with_fp16_accumulation(self):
         from fusionrt_comfy.nodes import apply_fusionrt_ops
 

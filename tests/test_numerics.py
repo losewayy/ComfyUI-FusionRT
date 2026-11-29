@@ -172,6 +172,14 @@ class BridgeTests(unittest.TestCase):
 
         cls.bridge = ops_bridge
 
+    def test_fallback_format_metadata_matches_native_table(self):
+        if not self.bridge.is_available():
+            self.skipTest("FusionRT extension is required to verify the fallback format table")
+        native = {entry["name"]: entry for entry in self.bridge._C.supported_formats()}
+        fallback = {entry["name"]: entry for entry in self.bridge._fallback_format_table()}
+        self.assertEqual(fallback, native)
+        self.assertEqual(self.bridge.supported_formats(), native)
+
     def test_repack_dequantizes_bit_exactly(self):
         if not self.bridge.is_available():
             self.skipTest("FusionRT extension is required for CPU repack and decode")
@@ -325,6 +333,29 @@ class CudaNumericsTests(unittest.TestCase):
         for x, output in results:
             self.check_output(output, x, dense, None, "Q6_K")
         self.assertFalse(torch.equal(results[0][1], results[1][1]))
+
+    def test_q6_k_misaligned_packed_view_matches_aligned_copy(self):
+        from fusionrt_comfy.quant import FusionRTOps, make_packed_tensor
+
+        n, k = 33, 256
+        raw = make_raw_weight("Q6_K", n, k)
+        stream = torch.cuda.Stream(device=self.device)
+        with torch.cuda.stream(stream):
+            view = torch.empty(raw.numel() + 2, dtype=torch.uint8, device=self.device)[2:].view_as(raw)
+            view.copy_(raw)
+            self.assertEqual(view.storage_offset(), 2)
+            self.assertTrue(view.is_contiguous())
+            self.assertEqual(view.data_ptr() % 16, 2)
+
+            x = make_activations((65, k), torch.float32, self.device)
+            aligned = view.clone()
+            expected = self.bridge.quantized_linear(x, aligned, None, n, "Q6_K")
+            weight = make_packed_tensor(view, (n, k), x.dtype, "Q6_K")
+            layer = FusionRTOps.Linear(k, n, bias=False, device=self.device, dtype=x.dtype)
+            layer.load_state_dict({"weight": weight})
+            self.assertEqual(layer.weight._qdata.data_ptr(), view.data_ptr())
+            with patch.object(self.bridge, "dequantize_weight", side_effect=AssertionError("dense fallback")):
+                torch.testing.assert_close(layer(x), expected, rtol=0, atol=0)
 
     def test_nvfp4_matches_comfy_kitchen_and_fp32_linear(self):
         if not self.bridge.nvfp4_device_supported(self.device):

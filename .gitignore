@@ -1,8 +1,11 @@
-/build/
+build*/
 /dist/
 *.egg-info/
 *.pyd
 *.so
+*.obj
+*.o
+*.pdb
 __pycache__/
 .pytest_cache/
 *.gguf

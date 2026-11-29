@@ -123,8 +123,6 @@ def _raw_ggml_weight(module, tensor_class, bridge, supported_formats):
     raw = weight.as_subclass(torch.Tensor)
     if not raw.is_contiguous() or raw.numel() != module.out_features * row_bytes:
         return None
-    if raw.is_cuda and raw.data_ptr() % 16:
-        return None
     return storage_format, format_name, raw.view(module.out_features, row_bytes)
 
 
@@ -165,6 +163,8 @@ def _has_ggml_patches(patcher, path, module):
 
 
 def _ggml_injection(paths, bridge, supported_formats):
+    from .quant import _aligned_packed_bytes
+
     def wrap(patcher, path, module, original):
         tensor_class = _ggml_tensor_class(module)
         active_patcher = ref(patcher)
@@ -205,16 +205,14 @@ def _ggml_injection(paths, bridge, supported_formats):
                     bias_dtype=input.dtype, offloadable=True,
                 )
                 try:
-                    if weight.data_ptr() % 16 == 0:
-                        return bridge.quantized_linear(
-                            input, weight, bias, module.out_features, storage_format,
-                        )
+                    return bridge.quantized_linear(
+                        input, _aligned_packed_bytes(weight), bias, module.out_features, storage_format,
+                    )
                 finally:
                     comfy.ops.uncast_bias_weight(source, weight, bias, offload)
             finally:
                 # ComfyUI can retain the cast input as a buffer-sizing identity.
                 source.weight = source.bias = None
-            return original(input)
 
         return forward
 

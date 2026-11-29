@@ -114,7 +114,7 @@ def is_eligible_packed_linear(
     *,
     text_encoder: bool | None = None,
 ) -> bool:
-    if storage_format not in FORMAT_IDS or not (0 < out_features <= _INT_MAX and 0 < in_features <= _INT_MAX):
+    if storage_format not in FORMAT_SPECS or not (0 < out_features <= _INT_MAX and 0 < in_features <= _INT_MAX):
         return False
     scopes = (False, True) if text_encoder is None else (text_encoder,)
     if not any(_matches_policy(key, family, scope) for scope in scopes):
@@ -456,19 +456,11 @@ def _minimax_config(entries, family, overrides):
     return inferred | overrides
 
 
-def _repack_target(format_name, out_features, in_features, allow_q6_a):
-    if format_name == "Q4_K" or (format_name == "Q6_K" and allow_q6_a):
-        return repacked_format(format_name, out_features, in_features, allow_q6_a)
-    if format_name in ("Q4_0", "Q8_0") and out_features >= 32 and in_features % 256 == 0:
-        return repacked_format(format_name, out_features, in_features, allow_q6_a)
-    return format_name
-
-
 def _require_extension_for_headers(tensors):
     if ops_bridge.is_available():
         return
     for info in tensors:
-        if info.format_name in FORMAT_IDS:
+        if info.format_name in FORMAT_SPECS:
             raise RuntimeError(
                 f"GGUF tensor {info.name!r} ({info.format_name}) requires the packed-weight extension. "
                 + _extension_unavailable_message()
@@ -528,7 +520,7 @@ def _materialize(reader, entries, family, dtype, report, repack, allow_q6_a, tex
             if eligible:
                 n, k = info.shape
                 raw = raw.view(n, info.row_bytes)
-                target = _repack_target(info.format_name, n, k, allow_q6_a) if repack else info.format_name
+                target = repacked_format(info.format_name, n, k, allow_q6_a) if repack else info.format_name
                 if target != info.format_name:
                     raw, target = repack_weight_cpu(raw, info.format_name, n, k, dst_format=target, allow_q6_a=allow_q6_a)
                 state[key] = make_packed_tensor(raw, info.shape, dtype, target)

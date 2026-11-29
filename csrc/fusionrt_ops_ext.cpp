@@ -12,6 +12,7 @@
 #include "fusionrt/repack.h"
 #include "fusionrt/tensor.h"
 #include "fusionrt/weight_codec.h"
+#include "fusionrt_build_fingerprint.h"
 
 #include <algorithm>
 #include <initializer_list>
@@ -421,7 +422,7 @@ at::Tensor dequantize_weight(const at::Tensor& packed_u8, int64_t format_id,
     return dense.to(packed_u8.device(), out_dtype);
 }
 
-py::list supported_format_table() {
+py::list supported_formats() {
     py::list table;
     for (const auto& format : formats) {
         if (!fusionrt::cuda_ops::dit_supports_weight_dtype(format.dtype)) continue;
@@ -452,7 +453,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "in_features"_a, "dst_format_id"_a, py::call_guard<py::gil_scoped_release>());
     m.def("dequantize_weight", &dequantize_weight, "packed_u8"_a, "format_id"_a, "out_features"_a,
           "in_features"_a, "out_dtype"_a, py::call_guard<py::gil_scoped_release>());
-    m.def("supported_format_table", &supported_format_table);
+    m.def("supported_formats", &supported_formats);
+    m.def("supported_format_table", &supported_formats);
+    m.def("fusionrt_build_fingerprint", [] { return FUSIONRT_BUILD_FINGERPRINT; });
     m.def("is_cuda_device_supported", &is_cuda_device_supported, "device_index"_a);
     m.def("cuda_device_unsupported_reason", &cuda_device_unsupported_reason, "device_index"_a);
     m.def("nvfp4_device_supported", &nvfp4_device_supported, "device"_a = 0);

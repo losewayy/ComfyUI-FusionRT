@@ -139,10 +139,15 @@ def _can_run_packed(input, weight):
         and weight.shape[0] <= _MAX_CUDA_OUT
         and weight.shape[1] <= _MAX_CUDA_IN
         and input.numel() // weight.shape[1] <= _MAX_CUDA_IN
-        and weight._qdata.data_ptr() % 16 == 0
         and weight.params.storage_format in ops_bridge.FORMAT_IDS
         and ops_bridge.is_cuda_device_supported(input.device)
     )
+
+
+def _aligned_packed_bytes(qdata: torch.Tensor) -> torch.Tensor:
+    qdata = qdata.contiguous()
+    # A contiguous view can still have an unaligned storage offset.
+    return qdata if qdata.data_ptr() % 16 == 0 else qdata.clone()
 
 
 def _dequantized_linear(input, weight, bias):
@@ -171,7 +176,9 @@ def _layout_linear(_first_arg, args, kwargs):
             weight = weight.dequantize()
         return F.linear(input, weight, bias)
     if _can_run_packed(input, weight):
-        return ops_bridge.quantized_linear(input, weight._qdata, bias, weight.shape[0], weight.params.storage_format)
+        return ops_bridge.quantized_linear(
+            input, _aligned_packed_bytes(weight._qdata), bias, weight.shape[0], weight.params.storage_format
+        )
     return _dequantized_linear(input, weight, bias)
 
 
@@ -258,7 +265,7 @@ class FusionRTOps(ops.manual_cast):
             ) as (weight, bias):
                 if _can_run_packed(input, weight):
                     return ops_bridge.quantized_linear(
-                        input, weight._qdata, bias, self.out_features, weight.params.storage_format
+                        input, _aligned_packed_bytes(weight._qdata), bias, self.out_features, weight.params.storage_format
                     )
                 return _dequantized_linear(input, weight, bias)
 
