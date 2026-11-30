@@ -29,6 +29,7 @@ _FALLBACK_FORMATS = (
     ("Q6_A",    15, None, 256, 224, True),
     ("IQ2_XXS", 18,  16, 256,  66, False),
     ("IQ2_XS",  19,  17, 256,  74, False),
+    ("IQ2_S",   31,  22, 256,  82, False),
     ("IQ3_XXS", 20,  18, 256,  98, False),
     ("IQ4_NL",  21,  20,  32,  18, True),
     ("IQ3_S",   22,  21, 256, 110, False),
