@@ -14,7 +14,7 @@
 
 ## 功能范围与当前状态
 
-- **原生 GGUF 加载器（`FusionRT GGUF Loader`）**：复用 ComfyUI 原生 `QuantizedTensor`，让支持的 DiT 线性层权重在 CUDA 上保持紧致打包存储，支持 CPU 锁页内存与 LowVRAM 卸载（覆盖 `Q4_K`/`Q4_KA`、`Q6_K`/`Q6_A`、`Q8_0`/`Q8_A`、`Q4_0`/`Q4_A`、`Q4_1`、`Q5_K`、`Q3_K`、`Q2_K`、`MXFP4`、`IQ*`、`TQ*`、`PQ2_0`、`PTQ1_0`）。
+- **原生 GGUF 加载器（`FusionRT GGUF Loader`）**：复用 ComfyUI 原生 `QuantizedTensor`，让支持的 DiT 线性层权重在 CUDA 上保持紧致打包存储，支持 CPU 锁页内存与 LowVRAM 卸载（覆盖 `Q4_K`/`Q4_KA`、`Q5_K`/`Q5_KA`、`Q6_K`/`Q6_A`、`Q8_0`/`Q8_A`、`Q4_0`/`Q4_A`、`Q4_1`、`Q3_K`、`Q2_K`、`Q8_K`、`MXFP4`、`IQ*`、`TQ*`、`PQ2_0`、`PTQ1_0`、`NVFP4`、`NVFP4_SCALED`、`F8_E4M3`、`F8_E5M2`）。
 - **工作流适配节点**：`Apply FusionRT Ops` 可接管现有 `ComfyUI-GGUF` 工作流里支持的线性层；`FusionRT LoRA Bypass` 在不拆包底座权重的前提下叠加 LoRA 更新；另附 `FusionRT GGUF CLIP Loader` 与可选的 `Apply FusionRT Sol VAE` 钩子。
 - **原生 `NVFP4`（`sm_120+`）**：在使用标准 ComfyUI 加载器后开启 `Apply FusionRT Ops` 的 `nvfp4` 选项，可将无偏置的 BF16/FP16 线性层派发到 `ops_bridge.nvfp4_*` cuBLASLt FP4 核函数。临界值舍入可能与 `comfy-kitchen` 略有微小差异，且动态激活缩放目前需要一次设备到主机的标量回读。
 - **实测对照基线**：已在 `Qwen-Image-2.1` `Q6_K`（1024x1024、Euler Simple 8 步、CFG 4）以及 `FLUX.2-klein-4b-nvfp4` 单步/层投影上对照 `ComfyUI-GGUF` 与 `comfy-kitchen` 完成数值与端到端验证。

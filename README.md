@@ -14,7 +14,7 @@ This is an early personal research project for running quantized GGUF diffusion 
 
 ## Scope and current state
 
-- **Direct GGUF loader (`FusionRT GGUF Loader`)**: Uses ComfyUI `QuantizedTensor` to keep eligible DiT linear weights packed on CUDA with CPU pinning and LowVRAM offload (`Q4_K`/`Q4_KA`, `Q6_K`/`Q6_A`, `Q8_0`/`Q8_A`, `Q4_0`/`Q4_A`, `Q4_1`, `Q5_K`, `Q3_K`, `Q2_K`, `MXFP4`, `IQ*`, `TQ*`, `PQ2_0`, `PTQ1_0`).
+- **Direct GGUF loader (`FusionRT GGUF Loader`)**: Uses ComfyUI `QuantizedTensor` to keep eligible DiT linear weights packed on CUDA with CPU pinning and LowVRAM offload (`Q4_K`/`Q4_KA`, `Q5_K`/`Q5_KA`, `Q6_K`/`Q6_A`, `Q8_0`/`Q8_A`, `Q4_0`/`Q4_A`, `Q4_1`, `Q3_K`, `Q2_K`, `Q8_K`, `MXFP4`, `IQ*`, `TQ*`, `PQ2_0`, `PTQ1_0`, `NVFP4`, `NVFP4_SCALED`, `F8_E4M3`, `F8_E5M2`).
 - **Workflow adapters**: `Apply FusionRT Ops` patches eligible linear layers in `ComfyUI-GGUF` workflows; `FusionRT LoRA Bypass` applies LoRA deltas without unpacking base weights; also includes `FusionRT GGUF CLIP Loader` and an opt-in `Apply FusionRT Sol VAE` hook.
 - **Native NVFP4 (`sm_120+`)**: Enable `nvfp4` in `Apply FusionRT Ops` on bias-free BF16/FP16 linear layers to dispatch `ops_bridge.nvfp4_*` cuBLASLt FP4 kernels. Tie rounding can differ slightly from `comfy-kitchen`, and dynamic activation scales read back a scalar to host.
 - **Tested references**: Verified on `Qwen-Image-2.1` `Q6_K` (1024x1024, 8 Euler Simple steps, CFG 4) and `FLUX.2-klein-4b-nvfp4` single-step / layer projections against `ComfyUI-GGUF` and `comfy-kitchen`.
