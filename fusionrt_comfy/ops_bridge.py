@@ -40,11 +40,18 @@ _FALLBACK_FORMATS = (
     ("Q2_0",    27,  42,  64,  18, True),
     ("PQ2_0",   28, 142, 128,  34, True),
     ("PTQ1_0",  29, 143, 128,  28, True),
+    ("IQ1_S",   32,  19, 256,  50, True),
+    ("IQ1_M",   33,  29, 256,  56, False),
+    ("Q8_K",    34,  15, 256, 292, True),
+    ("NVFP4",   35,  40,  64,  36, False),
+    ("F8_E4M3", 36,  43,   1,   1, False),
+    ("F8_E5M2", 37, None,  1,   1, False),
+    ("NVFP4_SCALED", 38, None, 64, 40, False),
 )
 
 
 def _fallback_format_table():
-    repack_targets = {"Q4_0": "Q4_A", "Q8_0": "Q8_A", "Q4_K": "Q4_KA", "Q6_K": "Q6_A"}
+    repack_targets = {"Q4_0": "Q4_A", "Q8_0": "Q8_A", "Q4_K": "Q4_KA", "Q5_K": "Q5_KA", "Q6_K": "Q6_A"}
     return [
         dict(name=name, format_id=format_id, ggml_id=ggml_id, block_size=block_size,
              block_bytes=block_bytes, int8_mmq=int8_mmq, repacked_target=repack_targets.get(name))
