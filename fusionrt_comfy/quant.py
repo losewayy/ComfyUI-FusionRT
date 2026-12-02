@@ -415,13 +415,26 @@ class LoRABypassRecord:
             raise ValueError(f"LoRA strength and alpha must be finite for {key}.")
 
     def apply(self, x, output):
-        a = self.A.to(device=x.device, dtype=x.dtype)
-        b = self.B.to(device=x.device, dtype=x.dtype)
+        a = self.A.to(device=x.device, dtype=x.dtype, non_blocking=True)
+        b = self.B.to(device=x.device, dtype=x.dtype, non_blocking=True)
         scale = self.strength if self.alpha is None else self.strength * (self.alpha / a.shape[0])
-        delta = (F.linear(F.linear(x, a), b) * scale).to(dtype=output.dtype)
+        hidden = F.linear(x, a)
+        if hidden.dtype != output.dtype:
+            hidden = hidden.to(dtype=output.dtype)
+        if b.dtype != output.dtype:
+            b = b.to(dtype=output.dtype)
+        target = output if self.slice_start is None else output[..., self.slice_start:self.slice_start + self.slice_len]
+        can_inplace = not (torch.is_grad_enabled() and (output.requires_grad or hidden.requires_grad or b.requires_grad))
+        if can_inplace and target.is_contiguous() and target.ndim >= 2:
+            target.view(-1, target.shape[-1]).addmm_(hidden.reshape(-1, hidden.shape[-1]), b.t(), beta=1.0, alpha=scale)
+            return output
+        hidden = hidden * scale
+        delta = F.linear(hidden, b)
         if self.slice_start is None:
+            if can_inplace:
+                return output.add_(delta)
             return output + delta
-        output[..., self.slice_start:self.slice_start + self.slice_len].add_(delta)
+        target.add_(delta)
         return output
 
 
