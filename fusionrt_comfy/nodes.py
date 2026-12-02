@@ -179,6 +179,11 @@ def _ggml_injection(paths, bridge, supported_formats):
         tensor_class = _ggml_tensor_class(module)
         active_patcher = ref(patcher)
 
+        def fallback(input, reason):
+            if not torch.compiler.is_compiling():
+                bridge.report_host_fallback("GGUF Linear", reason)
+            return original(input)
+
         def forward(input):
             patcher = active_patcher()
             if (
@@ -193,19 +198,20 @@ def _ggml_injection(paths, bridge, supported_formats):
                 or input.shape[-1] != module.in_features
                 or input.numel() // module.in_features > 2**31 - 1
                 or getattr(module, "dequant_dtype", None) not in (None, "target", input.dtype)
-                or _has_ggml_patches(patcher, path, module)
             ):
-                return original(input)
+                return fallback(input, "input dtype, layout, device or dimensions are unsupported")
+            if _has_ggml_patches(patcher, path, module):
+                return fallback(input, "the host owns a dynamic weight buffer or a weight patch")
 
             packed = _raw_ggml_weight(module, tensor_class, bridge, supported_formats)
             bias_supported, bias = _dense_bias(module)
             if not packed or not bias_supported:
-                return original(input)
+                return fallback(input, "weight or bias storage is unsupported")
             storage_format, _, raw = packed
             if (raw.is_cuda and raw.device != input.device) or (
                 bias is not None and bias.is_cuda and bias.device != input.device
             ):
-                return original(input)
+                return fallback(input, "input and weights are on different CUDA devices")
 
             # Passing a plain byte view prevents the caster from seeing logical GGUF geometry.
             source = SimpleNamespace(weight=raw, bias=bias, weight_function=(), bias_function=())

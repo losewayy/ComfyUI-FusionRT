@@ -199,19 +199,34 @@ class PackedWrapperTests(ComfyTestCase):
         self.assertFalse(patcher.injections)
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required for the device gate")
-    def test_unsupported_cuda_device_uses_native_dense_fallback(self):
+    def test_unsupported_cuda_device_rejects_before_cast(self):
         model, raw, bias = self.make_dit()
         x = numerics.make_activations((2, 3, 256), torch.float32, torch.device("cuda"))
-        expected_a = numerics.gguf_weight_fp32(raw["proj_in.weight"], "Q6_K").to(x.device)
-        expected_b = numerics.gguf_weight_fp32(raw["proj_out.weight"], "Q6_K").to(x.device)
-        expected = F.linear(x, expected_a, bias.to(x.device)) + F.linear(x, expected_b)
         with (
             mock.patch.object(self.bridge, "is_cuda_device_supported", return_value=False) as supported,
-            mock.patch.object(self.bridge, "quantized_linear", side_effect=AssertionError("packed dispatch")),
+            mock.patch.object(self.bridge, "cuda_device_unsupported_reason", return_value="missing test image"),
+            mock.patch.object(self.ops, "CastBiasWeightContext", side_effect=AssertionError("cast")),
+            self.assertRaisesRegex(RuntimeError, "missing test image"),
         ):
-            torch.testing.assert_close(model(x), expected)
+            model(x)
         supported.assert_called_with(x.device)
         self.assert_packed(model, raw, self.cpu)
+
+    def test_lora_sliced_delta_is_bounded_and_preserves_other_columns(self):
+        a = torch.randn((2, 4))
+        b = torch.randn((3, 2))
+        x = torch.randn((2, 5, 4))
+        record = self.quant.LoRABypassRecord(a, b, 0.5, slice_start=1, slice_len=3)
+        for output in (torch.randn((2, 5, 6)), torch.randn((5, 2, 6)).transpose(0, 1)):
+            expected = output.clone()
+            expected[..., 1:4] += F.linear(F.linear(x, a) * 0.5, b)
+            with (
+                mock.patch.object(self.quant, "_LORA_DELTA_TILE_BYTES", 24),
+                mock.patch.object(self.quant.F, "linear", wraps=F.linear) as linear,
+            ):
+                self.assertIs(record.apply(x, output), output)
+            self.assertTrue(all(call.args[0].shape[0] <= 2 for call in linear.call_args_list[1:]))
+            torch.testing.assert_close(output, expected)
 
 
 class Nvfp4CacheTests(ComfyTestCase):
@@ -1012,7 +1027,7 @@ class NativeNVFP4LifecycleTests(ComfyTestCase):
             torch.testing.assert_close(layer(x), expected, rtol=0, atol=0)
             linear.assert_called_once()
 
-    def test_ineligible_and_workspace_oom_use_native_linear(self):
+    def test_ineligible_uses_native_linear_and_workspace_oom_propagates(self):
         from fusionrt_comfy.nodes import apply_fusionrt_ops
 
         layer, x = self.make_linear()
@@ -1030,14 +1045,15 @@ class NativeNVFP4LifecycleTests(ComfyTestCase):
         branch, stats = apply_fusionrt_ops(patcher, strict=True, nvfp4=True)
         self.addCleanup(branch.eject_model)
         self.assertEqual((stats["eligible"], stats["injected"], stats["demoted"]), (1, 1, 2))
-        expected, expected_fp32 = layer(x), layer(x.float())
+        expected_fp32 = layer(x.float())
         branch.inject_model()
         self.assertNotIn("forward", vars(narrow))
         self.assertNotIn("forward", vars(biased))
         with mock.patch.object(self.bridge, "nvfp4_linear", side_effect=torch.OutOfMemoryError("workspace")) as linear:
             torch.testing.assert_close(layer(x.float()), expected_fp32, rtol=0, atol=0)
             linear.assert_not_called()
-            torch.testing.assert_close(layer(x), expected, rtol=0, atol=0)
+            with self.assertRaisesRegex(torch.OutOfMemoryError, "workspace"):
+                layer(x)
             linear.assert_called_once()
 
 

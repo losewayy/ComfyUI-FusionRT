@@ -8,7 +8,7 @@ from torch.nn import functional as F
 
 from comfy import model_management, ops
 from comfy.quant_ops import QuantizedTensor
-from comfy_kitchen.float_utils import F4_E2M1_MAX, F8_E4M3_MAX, roundup
+from comfy_kitchen.float_utils import roundup
 
 from . import ops_bridge
 
@@ -152,6 +152,11 @@ def wrap_linear(patcher, path, module, original):
     cache = _WeightCache()
     supported_devices = {}
 
+    def fallback(input, args, kwargs, reason):
+        if not torch.compiler.is_compiling():
+            ops_bridge.report_host_fallback("NVFP4", reason)
+        return original(input, *args, **kwargs)
+
     def forward(input, *args, **kwargs):
         patcher = active_patcher()
         weight = module.weight
@@ -161,38 +166,42 @@ def wrap_linear(patcher, path, module, original):
             or _has_patches(patcher, key, module) or weight.requires_grad
         ):
             cache.clear()
-            return original(input, *args, **kwargs)
+            return fallback(input, args, kwargs, "a patch, bias or weight setting requires the host Linear")
         if (
             input.device.type != "cuda" or input.device != patcher.load_device or input.layout != torch.strided
             or input.dtype not in _DTYPES or input.ndim < 2 or not input.numel()
             or input.requires_grad or isinstance(input, QuantizedTensor)
             or torch.compiler.is_compiling() or torch.cuda.is_current_stream_capturing()
         ):
-            return original(input, *args, **kwargs)
+            return fallback(input, args, kwargs, "input layout, device, dtype or capture mode is unsupported")
         device = input.device
         if device not in supported_devices:
             supported_devices[device] = ops_bridge.nvfp4_device_supported(device)
         if not supported_devices[device]:
             cache.clear()
-            return original(input, *args, **kwargs)
+            return fallback(input, args, kwargs, "the CUDA device or extension does not support NVFP4")
 
         geometry = _geometry(weight)
         if geometry is None:
             cache.clear()
-            return original(input, *args, **kwargs)
+            return fallback(input, args, kwargs, "the active NVFP4 weight geometry is unsupported")
         if input.shape[-1] != geometry[1] or input.numel() // input.shape[-1] > 2**31 - 16:
-            return original(input, *args, **kwargs)
+            return fallback(input, args, kwargs, "the input shape is unsupported")
         ops.run_every_op()
         try:
             result = _linear(module, input, weight, geometry, cache, patcher.is_dynamic())
         except RuntimeError as exc:
-            if not model_management.is_oom(exc) and not any(
-                status in str(exc) for status in ("CUBLAS_STATUS_NOT_SUPPORTED", "CUBLAS_STATUS_ALLOC_FAILED")
-            ):
-                raise
             cache.clear()
-            result = None
-        return original(input, *args, **kwargs) if result is None else result
+            if model_management.is_oom(exc):
+                raise
+            if "CUBLAS_STATUS_ALLOC_FAILED" in str(exc):
+                raise torch.OutOfMemoryError(str(exc)) from exc
+            if "CUBLAS_STATUS_NOT_SUPPORTED" not in str(exc):
+                raise
+            return fallback(input, args, kwargs, "cuBLASLt rejected the requested FP4 matmul")
+        if result is None:
+            return fallback(input, args, kwargs, "the active cast buffer or scale is incompatible")
+        return result
 
     return forward
 
@@ -207,13 +216,6 @@ def _linear(module, input, source, geometry, cache, dynamic):
     pre_quant_scale = getattr(module, "pre_quant_scale", None)
     if pre_quant_scale is not None:
         x = x * model_management.cast_to_device(pre_quant_scale, x.device, x.dtype)
-    if input_scale is None:
-        # ComfyUI rounds amax / 2688 to the input dtype before promoting to FP32.
-        # The extension's automatic FP32 scale has different quantization bins.
-        input_scale = float(x.abs().amax() / (F8_E4M3_MAX * F4_E2M1_MAX))
-        if not math.isfinite(input_scale) or input_scale <= 0:
-            return None
-
     with ops.CastBiasWeightContext(module, x, offloadable=True, compute_dtype=x.dtype, want_requant=True) as (weight, _):
         if source is not weight and (not _is_nvfp4(weight) or _geometry(weight) != geometry):
             return None

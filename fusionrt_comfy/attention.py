@@ -71,6 +71,8 @@ class _AttentionOverride:
         out = self._try(*args, **kwargs)
         if out is not None:
             return out
+        if self.mode != "auto" and not torch.compiler.is_compiling():
+            ops_bridge.report_host_fallback(self.mode, "attention mask, precision, geometry or tensor layout is unsupported")
         if self.previous is not None:
             return self.previous(original, *args, **kwargs)
         return original(*args, **kwargs)
@@ -91,6 +93,8 @@ class _AttentionOverride:
 def configure_attention(patcher, mode="auto"):
     """Set or remove our override on an owned patcher, preserving other overrides."""
     available = attention_available(patcher.load_device, mode)
+    if mode not in ("auto", "default") and not available:
+        ops_bridge.report_host_fallback(mode, "the selected CUDA device or native extension does not support the mode")
     options = patcher.model_options["transformer_options"]
     current = options.get(_OVERRIDE)
     previous = current.previous if isinstance(current, _AttentionOverride) else current

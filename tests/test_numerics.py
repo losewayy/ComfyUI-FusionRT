@@ -44,10 +44,10 @@ def native_nvfp4_linear(weight, input_scale=None, bias=None, pre_quant_scale=Non
     return layer
 
 
-REPACKS = {"Q4_K": "Q4_KA", "Q4_0": "Q4_A", "Q8_0": "Q8_A", "Q6_K": "Q6_A"}
+REPACKS = {"Q4_K": "Q4_KA", "Q4_0": "Q4_A", "Q8_0": "Q8_A", "Q5_K": "Q5_KA", "Q6_K": "Q6_A"}
 RAW_FORMATS = ("Q6_K", "Q4_K", "Q4_0", "Q8_0", "Q5_K", "Q2_K", "IQ4_XS", "MXFP4", "Q3_K")
-Q8_ACTIVATION_FORMATS = {"Q6_K", "Q6_A", "Q4_K", "Q4_KA", "Q4_A", "Q8_A", "Q5_K", "IQ4_XS", "MXFP4"}
-BLOCK_256_FORMATS = ("Q6_K", "Q6_A", "Q4_K", "Q4_KA", "Q4_A", "Q8_A", "Q5_K", "Q2_K", "IQ4_XS", "Q3_K")
+Q8_ACTIVATION_FORMATS = {"Q6_K", "Q6_A", "Q4_K", "Q4_KA", "Q4_A", "Q8_A", "Q5_K", "Q5_KA", "IQ4_XS", "MXFP4"}
+BLOCK_256_FORMATS = ("Q6_K", "Q4_K", "Q5_K", "Q2_K", "IQ4_XS", "Q3_K")
 UNALIGNED_K = (32, 96, 128, 2688)
 DTYPES = (torch.float32, torch.float16, torch.bfloat16)
 KERNEL_REL_L2 = dict(zip(DTYPES, (1e-4, 1e-3, 6e-3)))
@@ -178,8 +178,12 @@ class BridgeTests(unittest.TestCase):
             self.skipTest("FusionRT extension is required to verify the fallback format table")
         native = {entry["name"]: entry for entry in self.bridge._C.supported_formats()}
         fallback = {entry["name"]: entry for entry in self.bridge._fallback_format_table()}
-        self.assertEqual(fallback, native)
+        for name, geometry in fallback.items():
+            self.assertEqual(geometry, {key: native[name][key] for key in geometry})
         self.assertEqual(self.bridge.supported_formats(), native)
+        self.assertEqual({name: row["repacked_target"] for name, row in native.items() if row["repacked_target"]}, REPACKS)
+        for target in REPACKS.values():
+            self.assertIn(target, native)
 
     def _bridge_with_extension(self, extension):
         spec = importlib.util.spec_from_file_location("fusionrt_comfy._test_bridge", self.bridge.__file__)
@@ -195,28 +199,34 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(bridge.row_bytes_for("PQ2_0", 256), 68)
         self.assertEqual(bridge.FORMAT_IDS, {})
 
-    def test_legacy_partial_format_table_keeps_raw_format_when_target_is_missing(self):
+    def test_partial_format_table_rejects_unavailable_repack_target(self):
         rows = {row["name"]: row for row in self.bridge._fallback_format_table()}
         extension = SimpleNamespace(
-            supported_format_table=lambda: [rows["Q6_K"], dict(rows["PQ2_0"], block_bytes=1)],
-            repacked_format=Mock(return_value=rows["Q6_A"]["format_id"]),
+            supported_format_table=lambda: [
+                dict(rows["Q6_K"], format_id=9, int8_mmq=True, repacked_target="Q6_A"),
+                dict(rows["PQ2_0"], format_id=28, int8_mmq=True, repacked_target=None, block_bytes=1),
+            ],
+            repacked_format=Mock(return_value=15),
             repack_weight_cpu=Mock(),
         )
         bridge = self._bridge_with_extension(extension)
-        self.assertEqual(bridge.FORMAT_IDS, {"Q6_K": rows["Q6_K"]["format_id"]})
+        self.assertEqual(bridge.FORMAT_IDS, {"Q6_K": 9})
         self.assertEqual(bridge.row_bytes_for("PQ2_0", 256), 68)
-        self.assertEqual(bridge.repacked_format("Q6_K", 32, 256, allow_q6_a=True), "Q6_K")
-        extension.repacked_format.assert_called_once_with(rows["Q6_K"]["format_id"], 32, 256, True)
+        with self.assertRaisesRegex(RuntimeError, "unavailable repack format"):
+            bridge.repacked_format("Q6_K", 32, 256, allow_q6_a=True)
+        extension.repacked_format.assert_called_once_with(9, 32, 256, True)
         with self.assertRaisesRegex(RuntimeError, "PQ2_0"):
             bridge.dequantize_weight(torch.empty((1, 34), dtype=torch.uint8), "PQ2_0", 1, 128)
 
     def test_ambiguous_native_ids_do_not_enable_packed_formats(self):
         rows = {row["name"]: row for row in self.bridge._fallback_format_table()}
         extension = SimpleNamespace(supported_formats=lambda: [
-            rows["Q6_K"], dict(rows["Q4_K"], format_id=rows["Q6_K"]["format_id"]), rows["Q8_0"],
+            dict(rows["Q6_K"], format_id=9, int8_mmq=True, repacked_target=None),
+            dict(rows["Q4_K"], format_id=9, int8_mmq=True, repacked_target=None),
+            dict(rows["Q8_0"], format_id=3, int8_mmq=False, repacked_target=None),
         ])
         bridge = self._bridge_with_extension(extension)
-        self.assertEqual(bridge.FORMAT_IDS, {"Q8_0": rows["Q8_0"]["format_id"]})
+        self.assertEqual(bridge.FORMAT_IDS, {"Q8_0": 3})
         self.assertEqual(bridge.row_bytes_for("Q4_K", 256), 144)
 
     def test_fingerprint_read_error_does_not_log_source_path(self):
@@ -486,9 +496,26 @@ class CudaNumericsTests(unittest.TestCase):
                             call.assert_called_once()
                             if fixed:
                                 self.assertEqual(call.call_args.kwargs["x_global_scale"], scale.item())
+                            else:
+                                self.assertTrue(call.call_args.kwargs["round_dynamic_scale"])
                         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
                     finally:
                         branch.eject_model()
+
+    def test_nvfp4_tiled_activation_uses_whole_input_scale(self):
+        bridge = self.bridge
+        if not bridge.nvfp4_device_supported(self.device):
+            self.skipTest("Native NVFP4 requires sm_120+ and FP4-capable cuBLASLt")
+        for dtype in (torch.float16, torch.bfloat16):
+            with self.subTest(dtype=dtype):
+                weight = torch.randn((128, 96), device=self.device, dtype=dtype)
+                x = torch.randn((4257, 96), device=self.device, dtype=dtype)
+                x[-20:] *= 7
+                packed, scales = bridge.nvfp4_quantize_2d(weight, 0.03125)
+                rounded_scale = float(x.abs().amax() / 2688)
+                expected = bridge.nvfp4_linear(x, packed, scales, 0.03125, x_global_scale=rounded_scale)
+                actual = bridge.nvfp4_linear(x, packed, scales, 0.03125, round_dynamic_scale=True)
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
     def test_nvfp4_rejects_invalid_tensors(self):
         bridge = self.bridge

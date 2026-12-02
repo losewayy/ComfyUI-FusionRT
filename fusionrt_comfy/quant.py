@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import uuid
 from dataclasses import dataclass, replace
+from itertools import product
 from types import MethodType
 from weakref import WeakKeyDictionary, ref
 
@@ -47,6 +48,7 @@ _LAYOUT_NAME = "FusionRTGGUFLayout"
 _LINEAR_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 _MAX_CUDA_IN = 2**31 - 1
 _MAX_CUDA_OUT = _MAX_CUDA_IN - 127
+_LORA_DELTA_TILE_BYTES = 16 * 1024**2
 
 
 @dataclass(frozen=True)
@@ -166,6 +168,7 @@ def _packed_linear(input, weight, bias):
 
 
 def _dequantized_linear(input, weight, bias):
+    _require_packed_cuda_device(input.device)
     params = weight.params
     if params.is_transposed:
         return F.linear(input, weight.dequantize().to(device=input.device, dtype=input.dtype), bias)
@@ -177,6 +180,12 @@ def _dequantized_linear(input, weight, bias):
         qdata, params.storage_format, out_features, in_features, input.dtype
     )
     return F.linear(input, dense.to(device=input.device), bias)
+
+
+def _require_packed_cuda_device(device):
+    if device.type == "cuda" and not ops_bridge.is_cuda_device_supported(device):
+        reason = ops_bridge.cuda_device_unsupported_reason(device)
+        raise RuntimeError(f"Cannot execute this packed FusionRT weight on {device}. {reason}")
 
 
 @register_layout_op(torch.ops.aten.linear.default, FusionRTGGUFLayout)
@@ -358,6 +367,7 @@ class FusionRTOps(ops.manual_cast):
                 return super().forward_comfy_cast_weights(input)
             if self.weight_function:
                 raise RuntimeError("Packed FusionRT weights require the FusionRT LoRA Bypass node for LoRA patches.")
+            _require_packed_cuda_device(input.device)
             with ops.CastBiasWeightContext(
                 self, input=None, dtype=self.weight.dtype, device=input.device,
                 bias_dtype=input.dtype, offloadable=True,
@@ -429,6 +439,19 @@ class LoRABypassRecord:
             target.view(-1, target.shape[-1]).addmm_(hidden.reshape(-1, hidden.shape[-1]), b.t(), beta=1.0, alpha=scale)
             return output
         hidden = hidden * scale
+        if can_inplace and self.slice_start is not None and target.ndim >= 2:
+            rows = max(1, _LORA_DELTA_TILE_BYTES // (target.shape[-1] * target.element_size()))
+            if output.is_contiguous():
+                start = self.slice_start
+                matrices = ((output.view(-1, output.shape[-1])[:, start:start + self.slice_len],
+                             hidden.reshape(-1, hidden.shape[-1])),)
+            else:
+                matrices = ((target[index], hidden[index])
+                            for index in product(*(range(extent) for extent in target.shape[:-2])))
+            for dst, src in matrices:
+                for offset in range(0, dst.shape[0], rows):
+                    dst[offset:offset + rows].add_(F.linear(src[offset:offset + rows], b))
+            return output
         delta = F.linear(hidden, b)
         if self.slice_start is None:
             if can_inplace:

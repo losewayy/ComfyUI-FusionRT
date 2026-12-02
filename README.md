@@ -18,19 +18,19 @@ This is an early personal research project for running quantized GGUF diffusion 
 - **Native VRAM management**: FusionRT's diffusion and CLIP GGUF loaders follow ComfyUI's active VRAM mode. Packed weights use AIMDO's async offload when enabled, or ComfyUI's legacy patcher with `--disable-dynamic-vram`. `FusionRT LoRA Bypass` adds LoRA deltas without unpacking base weights in either mode.
 - **Workflow adapters**: `Apply FusionRT Ops` accelerates eligible `ComfyUI-GGUF` linear layers without bypassing host-managed weights. Use `FusionRT GGUF Loader` for native packed offload.
 - **Optional attention**: Both MODEL nodes expose `attention_mode`. `auto` uses FusionRT's native-precision non-causal attention when available and preserves existing overrides. `fusionrt` prefers FusionRT, `fusionrt_lowprec` opts into INT8 Q/K, and `default` leaves attention to the host or other nodes. `Apply FusionRT Sol VAE` uses the same native-precision kernel for compatible dense decoder windows; ConvRot INT8 keeps its native path. Older FusionRT builds and unsupported calls fall back without copying Q/K/V.
-- **Native NVFP4 (`sm_120+`)**: Enable `nvfp4` in `Apply FusionRT Ops` on bias-free BF16/FP16 linear layers to dispatch `ops_bridge.nvfp4_*` cuBLASLt FP4 kernels. Tie rounding can differ slightly from `comfy-kitchen`, and dynamic activation scales read back a scalar to host.
+- **Native NVFP4 (`sm_120+`)**: Enable `nvfp4` in `Apply FusionRT Ops` on bias-free BF16/FP16 linear layers to dispatch `ops_bridge.nvfp4_*` cuBLASLt FP4 kernels. Dynamic scaling stays on the GPU and rounds the scale in the activation dtype. FP4 quantization ties can still round differently from `comfy-kitchen`.
 - **Tested references**: Verified on `MiniMax-H3` `fl2va_pruned-Q4_K` + 8-step Turbo LoRA + Sol VAE INT8 (`1344x768`, 73 frames @ 24 fps, Euler Simple, RTX 5070 Ti Laptop 12 GB: `248.55 s` 8-step sampling / `7.85 GB` peak VRAM with `fusionrt_lowprec` INT8 Q/K attention vs `301.49 s` / `8.07 GB` on `ComfyUI-GGUF`, `1.21x` faster sampling), `Qwen-Image-2.1` `Q6_K` (1024x1024, 8 Euler Simple steps, CFG 4), and `FLUX.2-klein-4b-nvfp4` single-step / layer projections against `ComfyUI-GGUF` and `comfy-kitchen`.
 - **Known limits**: Packed models do not support checkpoint export via `Model Save`. Host support for external models such as `MiniMax-H3`, `MiniMax-H3-Image`, or `MOSS-Image` depends on upstream ComfyUI loaders.
 
 ## Install and build
 
-Requires ComfyUI (`7c78b56` or later, Python 3.12 + CUDA PyTorch), CMake 3.24+, Ninja, a C++20 toolchain, CUDA Toolkit 12.0+ (`sm_80+`; CUDA 12.8+ and `sm_120+` for NVFP4), and a sibling [fusionrt](https://github.com/losewayy/fusionrt) checkout (`570f6d1` or later, or set `FUSIONRT_DIR`).
+Requires ComfyUI (`7c78b56` or later, Python 3.12 + CUDA PyTorch), CMake 3.24+, Ninja, a C++20 toolchain, CUDA Toolkit 12.0+ (`sm_80+`; CUDA 12.8+ and `sm_120+` for NVFP4), and the matching sibling [fusionrt](https://github.com/losewayy/fusionrt) checkout. Set `FUSIONRT_DIR` to build from another directory. The core revision must provide `Nvfp4ScaleRounding` and `dequantize_row_q5_ka`.
 
 ```bash
 python setup.py build_ext --inplace
 ```
 
-`FUSIONRT_CUDA_ARCHITECTURES` defaults to `native`. CMake caches each resolved `FUSIONRT_DIR` under `build/fusionrt-ops/`; rebuild and restart ComfyUI when switching `fusionrt` checkouts.
+`FUSIONRT_CUDA_ARCHITECTURES` defaults to `native`. The build isolates CMake caches by source checkout, toolkit, compiler, PyTorch ABI, and CUDA targets. Rebuild and restart ComfyUI when changing one of these inputs. `ops_bridge.fusionrt_build_manifest()` reports the settings linked into the imported extension.
 
 ## Test
 
@@ -41,6 +41,8 @@ python -m unittest discover -s tests -p 'test_*.py' -v
 python tests/bench_dit_vs_gguf.py --case smoke --format Q6_K
 python tests/bench_nvfp4_vs_kitchen.py --comfyui-dir /path/to/ComfyUI --case qwen-attn
 ```
+
+Run `tests/e2e_qwen_image21.py` with the three checkpoint paths and select `--vram-mode legacy` or `--vram-mode dynamic`. Use `--fusionrt-plugin-dir` to test an alternate built checkout. On Windows, `timings.json` records sampled WDDM process-local usage and budget during sampling. Use `--repeats 3` and the `--max-*` flags to set timing, reservation and WDDM gates for the test machine.
 
 ## License
 

@@ -468,6 +468,22 @@ def _require_extension_for_headers(tensors):
             )
 
 
+def _packed_entry(key, info, family, text_encoder):
+    return (
+        info.format_name in FORMAT_IDS and len(info.shape) == 2 and info.shape == info.storage_shape
+        and is_eligible_packed_linear(key, info.format_name, *info.shape, family, text_encoder=text_encoder)
+    )
+
+
+def _require_device_for_packed(device, entries, family, text_encoder=False):
+    if (
+        device.type == "cuda" and not ops_bridge.is_cuda_device_supported(device)
+        and any(_packed_entry(key, info, family, text_encoder) for key, info in entries)
+    ):
+        reason = ops_bridge.cuda_device_unsupported_reason(device)
+        raise RuntimeError(f"The FusionRT GGUF loader cannot run packed weights on {device}. {reason}")
+
+
 def _decode_dense(raw, info, dtype):
     rows = math.prod(info.storage_shape[:-1])
     columns = info.storage_shape[-1]
@@ -514,12 +530,8 @@ def _materialize(reader, entries, family, dtype, report, repack, allow_q6_a, tex
                 report._record("native_dense", info.format_name)
                 continue
 
-            eligible = (
-                info.format_name in FORMAT_IDS and len(info.shape) == 2 and info.shape == info.storage_shape
-                and is_eligible_packed_linear(key, info.format_name, *info.shape, family, text_encoder=text_encoder)
-            )
             raw = reader.read_tensor(info)
-            if eligible:
+            if _packed_entry(key, info, family, text_encoder):
                 n, k = info.shape
                 raw = raw.view(n, info.row_bytes)
                 target = repacked_format(info.format_name, n, k, allow_q6_a) if repack else info.format_name
@@ -700,6 +712,7 @@ def load_gguf_diffusion_model(
     dtype = torch.bfloat16 if dequant_dtype is None else dequant_dtype
     if dtype not in (torch.float16, torch.bfloat16, torch.float32):
         raise ValueError("GGUF dequant_dtype must be torch.float16, torch.bfloat16 or torch.float32.")
+    load_device = model_management.get_torch_device()
     with open(path, "rb") as file:
         reader = _GGUFReader(file)
         entries, family = _diffusion_entries(reader)
@@ -723,10 +736,12 @@ def load_gguf_diffusion_model(
             raise ValueError(f"Incomplete canonical {family} GGUF diffusion checkpoint: {exc}.") from exc
         if not detected or detected.get("image_model") != _DETECTOR_FAMILY[family]:
             raise ValueError(f"ComfyUI could not identify a canonical {family} diffusion checkpoint.")
+        _require_device_for_packed(load_device, entries.items(), family)
         state = _materialize(reader, entries, family, dtype, report, repack, allow_q6_a)
 
     native = sd.load_diffusion_model_state_dict(
-        state, model_options={"custom_operations": _GGUFLoadOps}, metadata=metadata, disable_dynamic=disable_dynamic,
+        state, model_options={"custom_operations": _GGUFLoadOps, "load_device": load_device},
+        metadata=metadata, disable_dynamic=disable_dynamic,
     )
     if native is None:
         raise ValueError(f"ComfyUI could not load the detected {family} diffusion model.")
@@ -928,11 +943,15 @@ def load_gguf_text_encoder(
         # The MiniMax CLIP node supports both official conditioning encoders.
         family = "minimax_h3_image"
     report = LoadReport()
+    load_device = model_management.text_encoder_device()
     with ExitStack() as stack:
         readers = [_GGUFReader(stack.enter_context(open(path, "rb"))) for path in paths]
         entries = _text_entries(readers, family)
         _require_extension_for_headers(info for _, info in entries.values())
         clip_type, expected_te, merged_qkv, merged_mlp = _text_layout(entries, family)
+        _require_device_for_packed(
+            load_device, ((key, info) for key, (_, info) in entries.items()), family, text_encoder=True,
+        )
         state = {}
         for reader in readers:
             reader_entries = {key: info for key, (owner, info) in entries.items() if owner is reader}
@@ -943,7 +962,7 @@ def load_gguf_text_encoder(
     state = _text_host_keys(state, expected_te, merged_qkv)
     if getattr(sd.detect_te_model(state), "name", None) != expected_te:
         raise ValueError(f"ComfyUI could not identify the GGUF as {expected_te}. Check encoder and vision weights.")
-    options = {"custom_operations": _GGUFLoadOps, "initial_device": torch.device("cpu")}
+    options = {"custom_operations": _GGUFLoadOps, "initial_device": torch.device("cpu"), "load_device": load_device}
     if merged_qkv or merged_mlp:
         options[f"{expected_te.lower()}_model_config"] = {"merged_qkv": merged_qkv, "merged_mlp": merged_mlp}
     clip = sd.load_text_encoder_state_dicts(

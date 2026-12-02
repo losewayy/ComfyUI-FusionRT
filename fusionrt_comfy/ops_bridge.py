@@ -1,6 +1,10 @@
 """Python entry points for the FusionRT CUDA extension."""
 
+import json
 import logging
+import os
+import sys
+import sysconfig
 from collections import Counter
 from functools import lru_cache
 from importlib import import_module
@@ -12,51 +16,49 @@ from ._build_fingerprint import fusionrt_source_dir, source_fingerprint
 
 _LOG = logging.getLogger(__name__)
 
-# GGUF geometry remains available even when the extension cannot run a format.
-# FusionRT DType IDs and GGML qtype IDs are distinct, even for the same format.
-# Name, DType ID, GGML ID, logical block size, bytes per block, INT8 MMQ.
-_FALLBACK_FORMATS = (
-    ("Q4_0",     4,   2,  32,  18, False),
-    ("Q4_1",     7,   3,  32,  20, False),
-    ("Q8_0",     3,   8,  32,  34, False),
-    ("Q2_K",    16,  10, 256,  84, False),
-    ("Q3_K",    17,  11, 256, 110, False),
-    ("Q4_K",     8,  12, 256, 144, True),
-    ("Q5_K",    10,  13, 256, 176, True),
-    ("Q6_K",     9,  14, 256, 210, True),
-    ("Q4_A",    11, None, 256, 144, True),
-    ("Q4_KA",   14, None, 256, 144, True),
-    ("Q8_A",    12, None, 256, 272, True),
-    ("Q6_A",    15, None, 256, 224, True),
-    ("IQ2_XXS", 18,  16, 256,  66, False),
-    ("IQ2_XS",  19,  17, 256,  74, False),
-    ("IQ2_S",   31,  22, 256,  82, False),
-    ("IQ3_XXS", 20,  18, 256,  98, False),
-    ("IQ4_NL",  21,  20,  32,  18, True),
-    ("IQ3_S",   22,  21, 256, 110, False),
-    ("IQ4_XS",  23,  23, 256, 136, True),
-    ("TQ1_0",   24,  34, 256,  54, True),
-    ("TQ2_0",   25,  35, 256,  66, True),
-    ("MXFP4",   26,  39,  32,  17, True),
-    ("Q2_0",    27,  42,  64,  18, True),
-    ("PQ2_0",   28, 142, 128,  34, True),
-    ("PTQ1_0",  29, 143, 128,  28, True),
-    ("IQ1_S",   32,  19, 256,  50, True),
-    ("IQ1_M",   33,  29, 256,  56, False),
-    ("Q8_K",    34,  15, 256, 292, True),
-    ("NVFP4",   35,  40,  64,  36, False),
-    ("F8_E4M3", 36,  43,   1,   1, False),
-    ("F8_E5M2", 37, None,  1,   1, False),
-    ("NVFP4_SCALED", 38, None, 64, 40, False),
+
+@lru_cache(maxsize=32)
+def report_host_fallback(route: str, reason: str) -> None:
+    """Log the first live fallback for a route and reason in this process."""
+    _LOG.info("FusionRT %s is using the host implementation for some calls (%s).", route, reason)
+
+
+# The parser can identify GGUF rows without loading a CUDA extension.
+# Native dtype IDs, repack targets, and kernel eligibility come from FusionRT.
+_GGUF_GEOMETRY = (
+    ("Q4_0",     2,  32,  18),
+    ("Q4_1",     3,  32,  20),
+    ("Q8_0",     8,  32,  34),
+    ("Q2_K",    10, 256,  84),
+    ("Q3_K",    11, 256, 110),
+    ("Q4_K",    12, 256, 144),
+    ("Q5_K",    13, 256, 176),
+    ("Q6_K",    14, 256, 210),
+    ("IQ2_XXS", 16, 256,  66),
+    ("IQ2_XS",  17, 256,  74),
+    ("IQ2_S",   22, 256,  82),
+    ("IQ3_XXS", 18, 256,  98),
+    ("IQ4_NL",  20,  32,  18),
+    ("IQ3_S",   21, 256, 110),
+    ("IQ4_XS",  23, 256, 136),
+    ("TQ1_0",   34, 256,  54),
+    ("TQ2_0",   35, 256,  66),
+    ("MXFP4",   39,  32,  17),
+    ("Q2_0",    42,  64,  18),
+    ("PQ2_0",  142, 128,  34),
+    ("PTQ1_0", 143, 128,  28),
+    ("IQ1_S",   19, 256,  50),
+    ("IQ1_M",   29, 256,  56),
+    ("Q8_K",    15, 256, 292),
+    ("NVFP4",   40,  64,  36),
+    ("F8_E4M3", 43,   1,   1),
 )
 
 
 def _fallback_format_table():
-    repack_targets = {"Q4_0": "Q4_A", "Q8_0": "Q8_A", "Q4_K": "Q4_KA", "Q5_K": "Q5_KA", "Q6_K": "Q6_A"}
     return [
-        dict(name=name, format_id=format_id, ggml_id=ggml_id, block_size=block_size,
-             block_bytes=block_bytes, int8_mmq=int8_mmq, repacked_target=repack_targets.get(name))
-        for name, format_id, ggml_id, block_size, block_bytes, int8_mmq in _FALLBACK_FORMATS
+        dict(name=name, ggml_id=ggml_id, block_size=block_size, block_bytes=block_bytes)
+        for name, ggml_id, block_size, block_bytes in _GGUF_GEOMETRY
     ]
 
 
@@ -114,13 +116,36 @@ def _native_format_table(extension, fallback):
     return {}
 
 
+def _runtime_build_error(extension):
+    load_manifest = getattr(extension, "fusionrt_build_manifest", None)
+    if load_manifest is None:
+        return None
+    try:
+        manifest = json.loads(load_manifest())
+    except (TypeError, ValueError):
+        return "FusionRT extension has an invalid build manifest."
+    if not isinstance(manifest, dict) or manifest.get("schema_version") != "fusionrt.comfy_build.v1":
+        return "FusionRT extension has an unsupported build manifest."
+    runtime = {
+        "python_abi": sysconfig.get_config_var("SOABI") or sys.implementation.cache_tag,
+        "torch": str(torch.__version__),
+        "torch_cuda": torch.version.cuda,
+        "cxx11_abi": None if os.name == "nt" else int(torch.compiled_with_cxx11_abi()),
+    }
+    mismatch = [f"{key} (built {manifest.get(key)!r}, running {value!r})"
+                for key, value in runtime.items() if manifest.get(key) != value]
+    return f"FusionRT extension has an incompatible runtime: {', '.join(mismatch)}." if mismatch else None
+
+
 try:
     _C = import_module("._C", __package__)
 except (ImportError, OSError) as exc:
     _C = None
     _LOAD_ERROR = str(exc)
 else:
-    _LOAD_ERROR = None
+    _LOAD_ERROR = _runtime_build_error(_C)
+    if _LOAD_ERROR:
+        _C = None
 
 _fallback_specs = {entry["name"]: entry for entry in _fallback_format_table()}
 _native_specs = _native_format_table(_C, _fallback_specs)
@@ -153,6 +178,12 @@ def fusionrt_build_fingerprint() -> str | None:
     """Identify the FusionRT sources compiled into the loaded extension."""
     fingerprint = getattr(_C, "fusionrt_build_fingerprint", None)
     return fingerprint() if fingerprint is not None else None
+
+
+def fusionrt_build_manifest() -> dict | None:
+    """Return the toolchain manifest embedded in the native extension."""
+    manifest = getattr(_C, "fusionrt_build_manifest", None)
+    return json.loads(manifest()) if manifest is not None else None
 
 
 def _log_build_fingerprint():
@@ -241,7 +272,7 @@ def cuda_device_unsupported_reason(device=None) -> str:
 
 
 def supported_formats() -> dict[str, dict]:
-    return {name: spec.copy() for name, spec in FORMAT_SPECS.items()}
+    return {name: spec.copy() for name, spec in _native_specs.items()}
 
 
 def _native_format_id(storage_format: str) -> int:
@@ -258,7 +289,9 @@ def repacked_format(src_format: str, out_features: int, in_features: int, allow_
     if not callable(select) or not callable(getattr(native, "repack_weight_cpu", None)):
         return src_format
     dst_id = select(src_id, out_features, in_features, allow_q6_a)
-    return _FORMAT_NAMES.get(dst_id, src_format) if type(dst_id) is int else src_format
+    if type(dst_id) is not int or dst_id not in _FORMAT_NAMES:
+        raise RuntimeError(f"FusionRT selected an unavailable repack format for {src_format}: {dst_id!r}. Rebuild the extension.")
+    return _FORMAT_NAMES[dst_id]
 
 
 def repack_weight_cpu(
@@ -368,14 +401,29 @@ def nvfp4_linear(
     bias: torch.Tensor | None = None,
     x_global_scale: float = 0.0,
     dtype: torch.dtype | None = None,
+    *,
+    round_dynamic_scale: bool = False,
 ) -> torch.Tensor:
     """Use native FP4 GEMM, with on-device amax scaling when x_global_scale <= 0."""
-    return _require_extension().nvfp4_linear(x, w_qdata, w_scales_swizzled, w_global_scale, bias, x_global_scale, dtype)
+    native = _require_extension()
+    args = x, w_qdata, w_scales_swizzled, w_global_scale, bias, x_global_scale, dtype
+    if not round_dynamic_scale:
+        return native.nvfp4_linear(*args)
+    try:
+        return native.nvfp4_linear(*args, round_dynamic_scale=True)
+    except TypeError as exc:
+        raise RuntimeError("Rebuild the FusionRT extension to enable native NVFP4 activation scaling.") from exc
 
 
 def nvfp4_linear_bf16(x, qdata, scales, weight_scale, input_scale):
-    return nvfp4_linear(x, qdata, scales, weight_scale, x_global_scale=input_scale, dtype=torch.bfloat16)
+    return nvfp4_linear(
+        x, qdata, scales, weight_scale, x_global_scale=input_scale or 0.0, dtype=torch.bfloat16,
+        round_dynamic_scale=input_scale is None,
+    )
 
 
 def nvfp4_linear_fp16(x, qdata, scales, weight_scale, input_scale):
-    return nvfp4_linear(x, qdata, scales, weight_scale, x_global_scale=input_scale, dtype=torch.float16)
+    return nvfp4_linear(
+        x, qdata, scales, weight_scale, x_global_scale=input_scale or 0.0, dtype=torch.float16,
+        round_dynamic_scale=input_scale is None,
+    )

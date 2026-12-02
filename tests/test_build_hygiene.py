@@ -1,5 +1,6 @@
 """Verify the setuptools/CMake handoff without running a CUDA toolchain."""
 
+import json
 import os
 from pathlib import Path
 import runpy
@@ -18,13 +19,15 @@ class BuildCacheTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             sources = [root / name for name in ("checkout A", "checkout B")]
-            for source in sources:
+            for index, source in enumerate(sources):
                 (source / "include" / "fusionrt").mkdir(parents=True)
                 (source / "include" / "fusionrt" / "dit_ops.h").touch()
-                (source / "CMakeLists.txt").write_text("project(fixture NONE)\n", encoding="utf-8")
+                (source / "CMakeLists.txt").write_text(f"project(fixture_{index} NONE)\n", encoding="utf-8")
             toolkit = root / "fake toolkit"
             (toolkit / "bin").mkdir(parents=True)
             (toolkit / "bin" / ("nvcc.exe" if os.name == "nt" else "nvcc")).touch()
+            compiler = root / ("cl.exe" if os.name == "nt" else "c++")
+            compiler.touch()
             with (
                 patch.dict(os.environ, FUSIONRT_DIR=str(sources[0]),
                            FUSIONRT_CUDA_ARCHITECTURES="80-real", VSCMD_ARG_TGT_ARCH="x64"),
@@ -42,19 +45,32 @@ class BuildCacheTests(unittest.TestCase):
                         build_dir.mkdir(parents=True, exist_ok=True)
                         build_dirs.append(build_dir)
 
-                with patch("subprocess.run", side_effect=run_cmake), patch.object(cpp_extension.BuildExtension, "build_extensions"):
-                    for source in (*sources, sources[0]):
-                        cls.build_extensions.__globals__["FUSIONRT_DIR"] = source
+                def version(command, **_):
+                    return "14.2.0" if command[0] == str(compiler) else "release 13.4, V13.4.67"
+
+                with (patch("subprocess.run", side_effect=run_cmake),
+                      patch("subprocess.check_output", side_effect=version),
+                      patch("shutil.which", side_effect=lambda name: str(compiler) if name in {"cl", "c++"} else None),
+                      patch.object(cpp_extension.BuildExtension, "build_extensions")):
+                    for source, arch in [(sources[0], "80-real"), (sources[1], "80-real"),
+                                         (sources[0], "120-real"), (sources[0], "80-real")]:
+                        cls.build_extensions.__globals__.update(FUSIONRT_DIR=source, CUDA_ARCHITECTURES=arch)
                         extension = SimpleNamespace(extra_objects=[], include_dirs=[], depends=[])
                         command = cls(Distribution(), use_ninja=False)
                         command.extensions = [extension]
                         command.build_extensions()
                         library, header = map(Path, extension.depends)
                         self.assertEqual(library.parent, build_dirs[-1])
+                        self.assertEqual(header.parent, library.parent)
+                        self.assertTrue(command.force)
                         headers.append(header.read_text(encoding="ascii"))
+                        encoded = headers[-1].split("#define FUSIONRT_BUILD_MANIFEST ")[1].strip()
+                        manifest = json.loads(json.loads(encoded))
+                        self.assertEqual(manifest["cuda_architectures"], arch)
+                        self.assertEqual(manifest["cuda_toolkit"], "13.4.67")
 
-        self.assertEqual(build_dirs[0], build_dirs[2])
-        self.assertNotEqual(build_dirs[0], build_dirs[1])
-        self.assertEqual(headers[0], headers[2])
+        self.assertEqual(build_dirs[0], build_dirs[3])
+        self.assertEqual(len(set(build_dirs)), 3)
+        self.assertEqual(headers[0], headers[3])
         self.assertNotEqual(headers[0], headers[1])
         self.assertTrue(all(str(root) not in header for header in headers))

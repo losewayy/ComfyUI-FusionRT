@@ -1,5 +1,6 @@
 #include <ATen/ATen.h>
 #include <ATen/Parallel.h>
+#include <ATen/record_function.h>
 #include <c10/cuda/CUDACachingAllocator.h>
 #include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -7,6 +8,7 @@
 #include <pybind11/stl.h>
 #include <torch/csrc/utils/pybind.h>
 
+#include "fusionrt/cost_model.h"
 #include "fusionrt/dit_ops.h"
 #include "fusionrt/nvfp4_ops.h"
 #if __has_include("fusionrt/ops.h")
@@ -79,30 +81,24 @@ void require_nvfp4_device(int device) {
 struct FormatInfo {
     DType dtype;
     int ggml_id;
-    bool int8_mmq;
 };
 
 constexpr FormatInfo formats[] = {
-    {DType::Q4_0, 2, false},
-    {DType::Q4_1, 3, false},
-    {DType::Q8_0, 8, false},
-    {DType::Q2_K, 10, false},
-    {DType::Q4_K, 12, true},
-    {DType::Q5_K, 13, true},
-    {DType::Q6_K, 14, true},
-    {DType::Q4_A, -1, true},
-    {DType::Q4_KA, -1, true},
-    {DType::Q8_A, -1, true},
-    {DType::Q6_A, -1, true},
-#define CODEC_FORMAT(name, ggml_id, block, bytes) \
-    {DType::name, ggml_id, fusionrt::has_weight_codec_int8(DType::name)},
-    FUSIONRT_WEIGHT_CODEC_FORMATS(CODEC_FORMAT)
-#undef CODEC_FORMAT
+#define GGML_FORMAT(name, ggml_id, block, bytes) {DType::name, ggml_id},
+    FUSIONRT_GGML_FORMATS(GGML_FORMAT)
+    FUSIONRT_EXTRA_WEIGHT_CODECS(GGML_FORMAT)
+#undef GGML_FORMAT
+    {DType::Q4_A, -1},
+    {DType::Q4_KA, -1},
+    {DType::Q5_KA, -1},
+    {DType::Q8_A, -1},
+    {DType::Q6_A, -1},
 };
 
 DType checked_format(int64_t format_id) {
     for (const auto& format : formats) {
-        if (format_id == static_cast<int>(format.dtype)) return format.dtype;
+        if (format_id == static_cast<int>(format.dtype) && fusionrt::cuda_ops::dit_supports_weight_dtype(format.dtype))
+            return format.dtype;
     }
     TORCH_CHECK(false, "Unsupported FusionRT weight format ID: ", format_id);
 }
@@ -166,9 +162,10 @@ at::Tensor quantized_linear(const at::Tensor& x, const at::Tensor& packed_weight
         bias_dtype = activation_dtype(bias->scalar_type(), "bias");
     }
 
-    const c10::cuda::CUDAGuard guard(x.device());
+    const c10::cuda::CUDAGuard device_guard(x.device());
     const auto reason = cuda_device_unsupported_reason(x.device().index());
     TORCH_CHECK(reason.empty(), reason);
+    RECORD_USER_SCOPE("fusionrt::linear");
     auto shape = x.sizes().vec();
     shape.back() = n;
     auto y = at::empty(shape, x.options());
@@ -290,7 +287,7 @@ at::Tensor nvfp4_dequantize_2d(const at::Tensor& qdata, const at::Tensor& swizzl
 
 at::Tensor nvfp4_linear(const at::Tensor& x, const at::Tensor& w_qdata, const at::Tensor& w_scales_swizzled,
                        float w_global_scale, const std::optional<at::Tensor>& bias, float x_global_scale,
-                       const std::optional<at::ScalarType>& dtype) {
+                       const std::optional<at::ScalarType>& dtype, bool round_dynamic_scale) {
     TORCH_CHECK(x.is_cuda() && x.layout() == at::kStrided && x.dim() >= 1,
                 "NVFP4 linear requires a strided CUDA tensor [..., in_features]");
     const auto x_dtype = activation_dtype(x.scalar_type(), "x");
@@ -315,13 +312,14 @@ at::Tensor nvfp4_linear(const at::Tensor& x, const at::Tensor& w_qdata, const at
         bias_dtype = activation_dtype(bias->scalar_type(), "bias");
     }
 
-    const c10::cuda::CUDAGuard guard(x.device());
+    const c10::cuda::CUDAGuard device_guard(x.device());
+    RECORD_USER_SCOPE("fusionrt::linear");
     auto shape = x.sizes().vec();
     shape.back() = n;
     auto out = at::empty(shape, x.options().dtype(out_dtype));
     if (!out.numel()) return out;
 
-    const auto bytes = fusionrt::cuda_ops::nvfp4_linear_workspace_bytes(m, n, k);
+    const auto bytes = fusionrt::cuda_ops::nvfp4_linear_workspace_bytes(m, n, k, y_dtype, bias.has_value());
     TORCH_CHECK(bytes <= std::numeric_limits<int64_t>::max(), "NVFP4 workspace size overflow");
     auto workspace = at::empty({static_cast<int64_t>(bytes)}, x.options().dtype(at::kByte));
     TORCH_CHECK(reinterpret_cast<uintptr_t>(workspace.data_ptr()) % 256 == 0,
@@ -337,7 +335,9 @@ at::Tensor nvfp4_linear(const at::Tensor& x, const at::Tensor& w_qdata, const at
     fusionrt::cuda_ops::nvfp4_linear(input.const_data_ptr(), x_dtype, w_qdata.const_data_ptr<uint8_t>(),
         static_cast<const uint8_t*>(w_scales_swizzled.const_data_ptr()), w_global_scale, x_global_scale,
         bias ? bias_input.const_data_ptr() : nullptr, bias_dtype, out.data_ptr(), y_dtype,
-        m, n, k, workspace.data_ptr(), bytes, stream.stream());
+        m, n, k, workspace.data_ptr(), bytes, stream.stream(),
+        round_dynamic_scale ? fusionrt::cuda_ops::Nvfp4ScaleRounding::InputDType
+                            : fusionrt::cuda_ops::Nvfp4ScaleRounding::FullPrecision);
     C10_CUDA_CHECK(cudaGetLastError());
     return out;
 }
@@ -392,6 +392,7 @@ DecodeRow row_decoder(DType dtype) {
         case DType::Q6_K: return decode_row<BlockQ6_K, dequantize_row_q6_k>;
         case DType::Q4_A: return decode_row<BlockQ4_A, dequantize_row_q4_a>;
         case DType::Q4_KA: return decode_row<BlockQ4_KA, dequantize_row_q4_ka>;
+        case DType::Q5_KA: return decode_row<BlockQ5_KA, dequantize_row_q5_ka>;
         case DType::Q8_A: return decode_row<BlockQ8_A, dequantize_row_q8_a>;
         case DType::Q6_A: return decode_row<BlockQ6_A, dequantize_row_q6_a>;
         default:
@@ -410,7 +411,7 @@ at::Tensor dequantize_weight(const at::Tensor& packed_u8, int64_t format_id,
 
     // Decode the exact CPU reference values, including on CUDA fallback calls.
     auto packed_cpu = packed_u8.cpu();
-    if ((format == DType::Q4_KA || format == DType::Q6_A) && !aligned16(packed_cpu)) {
+    if (fusionrt::cost_detail::mmq_weight_alignment(format) == 16 && !aligned16(packed_cpu)) {
         packed_cpu = packed_cpu.clone();
     }
     auto dense = at::empty({n, k}, packed_cpu.options().dtype(at::kFloat));
@@ -436,7 +437,8 @@ py::list supported_formats() {
         entry["ggml_id"] = format.ggml_id < 0 ? py::object(py::none()) : py::object(py::int_(format.ggml_id));
         entry["block_size"] = fusionrt::dtype_block_size(format.dtype);
         entry["block_bytes"] = fusionrt::dtype_type_size(format.dtype);
-        entry["int8_mmq"] = format.int8_mmq;
+        entry["int8_mmq"] = fusionrt::cost_detail::mmq_weight_alignment(format.dtype) != 0 ||
+                           fusionrt::has_weight_codec_int8(format.dtype);
         entry["repacked_target"] = target == format.dtype ? py::object(py::none()) :
             py::object(py::str(fusionrt::dtype_name(target)));
         table.append(std::move(entry));
@@ -482,7 +484,8 @@ std::optional<at::Tensor> attention_noncausal(const at::Tensor& q, const at::Ten
     if (fusionrt_ops_attention_workspace_bytes_v1(&desc, &bytes) != FUSIONRT_OPS_OK) return std::nullopt;
     TORCH_CHECK(bytes <= std::numeric_limits<int64_t>::max(), "FusionRT attention workspace size overflow");
 
-    const c10::cuda::CUDAGuard guard(q.device());
+    const c10::cuda::CUDAGuard device_guard(q.device());
+    RECORD_USER_SCOPE("fusionrt::attention");
     const auto stream = at::cuda::getCurrentCUDAStream(q.device().index());
     auto out = at::empty({b, m, h, d}, q.options()).transpose(1, 2);
     auto workspace = bytes ? at::empty({static_cast<int64_t>(bytes)}, q.options().dtype(at::kByte)) : at::Tensor();
@@ -516,6 +519,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("supported_formats", &supported_formats);
     m.def("supported_format_table", &supported_formats);
     m.def("fusionrt_build_fingerprint", [] { return FUSIONRT_BUILD_FINGERPRINT; });
+#ifdef FUSIONRT_BUILD_MANIFEST
+    m.def("fusionrt_build_manifest", [] { return FUSIONRT_BUILD_MANIFEST; });
+#endif
     m.def("is_cuda_device_supported", &is_cuda_device_supported, "device_index"_a);
     m.def("cuda_device_unsupported_reason", &cuda_device_unsupported_reason, "device_index"_a);
     m.def("nvfp4_device_supported", &nvfp4_device_supported, "device"_a = 0);
@@ -528,5 +534,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "global_scale"_a, "dtype"_a = at::kFloat, py::call_guard<py::gil_scoped_release>());
     m.def("nvfp4_linear", &nvfp4_linear, "x"_a, "w_qdata"_a, "w_scales_swizzled"_a,
           "w_global_scale"_a, "bias"_a = py::none(), "x_global_scale"_a = 0.0f, "dtype"_a = py::none(),
+          "round_dynamic_scale"_a = false,
           py::call_guard<py::gil_scoped_release>());
 }

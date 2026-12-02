@@ -18,13 +18,13 @@
 - **原生显存管理**：FusionRT 的扩散模型和 CLIP GGUF 加载器沿用 ComfyUI 当前的显存模式。启用动态显存时，打包权重使用 AIMDO 异步卸载；设置 `--disable-dynamic-vram` 时，使用旧版显存管理。两种模式下，`FusionRT LoRA Bypass` 都能在不解包底座权重的情况下叠加 LoRA 更新。
 - **工作流适配节点**：`Apply FusionRT Ops` 加速符合条件的 `ComfyUI-GGUF` 线性层，不绕过 ComfyUI 管理的权重。需要原生打包权重卸载时，使用 `FusionRT GGUF Loader`。
 - **可选注意力加速**：两个 MODEL 节点均提供 `attention_mode`。`auto` 在支持时使用 FusionRT 原精度非因果注意力，并保留已有后端设置；`fusionrt` 优先使用 FusionRT，`fusionrt_lowprec` 使用 INT8 Q/K，`default` 由 ComfyUI 或其他节点选择后端。`Apply FusionRT Sol VAE` 对支持的非量化解码窗口使用同一原精度内核，ConvRot INT8 继续使用原有后端。FusionRT 版本或输入不受支持时，回退到原有实现，不复制 Q/K/V。
-- **原生 `NVFP4`（`sm_120+`）**：在使用标准 ComfyUI 加载器后开启 `Apply FusionRT Ops` 的 `nvfp4` 选项，可将无偏置的 BF16/FP16 线性层派发到 `ops_bridge.nvfp4_*` cuBLASLt FP4 核函数。临界值舍入可能与 `comfy-kitchen` 略有微小差异，且动态激活缩放目前需要一次设备到主机的标量回读。
+- **原生 `NVFP4`（`sm_120+`）**。在 `Apply FusionRT Ops` 中启用 `nvfp4` 后，兼容的无偏置 BF16/FP16 线性层会调用 `ops_bridge.nvfp4_*` 的 cuBLASLt FP4 算子。动态激活缩放在 GPU 上按输入数据类型舍入。FP4 量化临界值的舍入仍可能与 `comfy-kitchen` 不同。
 - **实测对照基线**：已在 `MiniMax-H3` `fl2va_pruned-Q4_K` + 8 步 Turbo LoRA + Sol VAE INT8（`1344x768`、73 帧 @ 24 fps、Euler Simple，RTX 5070 Ti Laptop 12 GB：`fusionrt_lowprec` INT8 Q/K 注意力 8 步采样 `248.55 s` / 峰值显存 `7.85 GB`，对照 `ComfyUI-GGUF` `301.49 s` / `8.07 GB`，采样提速 `1.21x`）、`Qwen-Image-2.1` `Q6_K`（1024x1024、Euler Simple 8 步、CFG 4）以及 `FLUX.2-klein-4b-nvfp4` 单步/层投影上对照 `ComfyUI-GGUF` 与 `comfy-kitchen` 完成数值与端到端验证。
 - **已知限制**：已紧致打包的模型不支持通过 ComfyUI `Model Save` 节点导出权重；第三方外部扩散模型（如 `MiniMax-H3`、`MiniMax-H3-Image`、`MOSS-Image`）能否加载依赖上游 ComfyUI 原生宿主支持。
 
 ## 安装与编译
 
-需要 ComfyUI（`7c78b56` 或更新版本，Python 3.12 + CUDA PyTorch）、CMake 3.24+、Ninja、C++20 编译链、CUDA Toolkit 12.0+（`sm_80+`；使用 NVFP4 需 12.8+ 与 `sm_120+` GPU），以及同级或由环境变量 `FUSIONRT_DIR` 指定的 [fusionrt](https://github.com/losewayy/fusionrt) 源码（`570f6d1` 或更新）。
+需要 ComfyUI（`7c78b56` 或更新版本，Python 3.12 + CUDA PyTorch）、CMake 3.24+、Ninja、C++20 编译链、CUDA Toolkit 12.0+ 和 `sm_80+` GPU。NVFP4 要求 CUDA Toolkit 12.8+ 和 `sm_120+` GPU。使用包含 `Nvfp4ScaleRounding` 和 `dequantize_row_q5_ka` 的 [fusionrt](https://github.com/losewayy/fusionrt) 源码。默认从同级目录读取，也可设置 `FUSIONRT_DIR`。
 
 在 ComfyUI 的 Python 虚拟环境中执行就地编译：
 
@@ -32,7 +32,7 @@
 python setup.py build_ext --inplace
 ```
 
-`FUSIONRT_CUDA_ARCHITECTURES` 默认为 `native`。CMake 会按 `FUSIONRT_DIR` 路径在 `build/fusionrt-ops/` 下分别缓存构建；切换 `fusionrt` 源码目录或版本后请重新编译并重启 ComfyUI。
+`FUSIONRT_CUDA_ARCHITECTURES` 默认为 `native`。构建按源码目录、CUDA 工具包、编译器、PyTorch ABI 和目标架构划分 CMake 缓存。变更这些设置后重新编译并重启 ComfyUI。用 `ops_bridge.fusionrt_build_manifest()` 查看已加载扩展的构建信息。
 
 ## 测试
 
@@ -43,6 +43,8 @@ python -m unittest discover -s tests -p 'test_*.py' -v
 python tests/bench_dit_vs_gguf.py --case smoke --format Q6_K
 python tests/bench_nvfp4_vs_kitchen.py --comfyui-dir /path/to/ComfyUI --case qwen-attn
 ```
+
+运行 `tests/e2e_qwen_image21.py` 时传入三个模型文件路径，并选择 `--vram-mode legacy` 或 `--vram-mode dynamic`。用 `--fusionrt-plugin-dir` 测试另一个已构建的插件目录。Windows 下的 `timings.json` 会记录采样期间本进程的 WDDM 本地显存用量和预算。用 `--repeats 3` 重复测试，再用 `--max-*` 为测试机器设置耗时、显存预留和 WDDM 门禁。
 
 ## License
 
