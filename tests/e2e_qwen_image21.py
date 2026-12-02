@@ -211,24 +211,41 @@ def unload_models():
 def sample(model, args, conditioning, noise, bridge, gguf_ops, steps):
     import torch
     import comfy.sample
+    from comfy import model_management
     from wddm_telemetry import watch_wddm_budget
 
     positive, negative, latent = conditioning
     device = model.load_device
+    stream = torch.cuda.current_stream(device)
     latent_image = comfy.sample.fix_empty_latent_channels(model, latent["samples"])
     completed = []
+    host_load_models_s = 0.0
+    load_models_gpu = model_management.load_models_gpu
+
+    def time_load_models(*args, **kwargs):
+        nonlocal host_load_models_s
+        start = time.perf_counter()
+        try:
+            return load_models_gpu(*args, **kwargs)
+        finally:
+            host_load_models_s += time.perf_counter() - start
 
     def callback(step, *_):
         event = torch.cuda.Event(enable_timing=True)
-        event.record()
+        event.record(stream)
         completed.append(event)
         logging.info("Denoising iteration %d/%d submitted", step + 1, steps)
 
     torch.cuda.synchronize(device)
     torch.cuda.reset_peak_memory_stats(device)
     device_index = torch.cuda.current_device() if device.index is None else device.index
-    with count_calls(bridge, gguf_ops) as counts, watch_wddm_budget(device_index) as wddm:
+    with (
+        count_calls(bridge, gguf_ops) as counts, watch_wddm_budget(device_index) as wddm,
+        patch.object(model_management, "load_models_gpu", time_load_models),
+    ):
         start = time.perf_counter()
+        started = torch.cuda.Event(enable_timing=True)
+        started.record(stream)
         samples = comfy.sample.sample(
             model, noise, steps, args.cfg, "euler", "simple", positive, negative, latent_image,
             callback=callback, disable_pbar=True, seed=args.seed,
@@ -242,6 +259,8 @@ def sample(model, args, conditioning, noise, bridge, gguf_ops, steps):
         raise RuntimeError(f"Expected {steps} complete, finite Euler steps")
     metrics = {
         "sampling_s": wall,
+        "host_load_models_s": host_load_models_s,
+        "first_step_s": started.elapsed_time(completed[0]) / 1000,
         "warm_step_s": statistics.mean(intervals) if intervals else None,
         "warm_interval_s": intervals,
         "peak_allocated_gib": peak_allocated,
@@ -316,7 +335,7 @@ def timing_summary(runs):
     summary = {}
     for route in runs[0]["routes"]:
         summary[route] = {}
-        for key in TIMING_GATES.values():
+        for key in (*TIMING_GATES.values(), "host_load_models_s", "first_step_s", "load_to_first_step_s"):
             samples = [run["routes"][route][key] for run in runs]
             iqr = None
             if len(samples) > 1:
@@ -521,7 +540,10 @@ def main(argv=None):
             torch.cuda.synchronize(model.load_device)
         cold = time.perf_counter() - start
         latent, metrics = sample(model, args, conditioning, noise, bridge, gguf_ops, args.steps)
-        metrics.update(captured, cold_load_s=cold, load_to_sample_s=cold + metrics["sampling_s"])
+        metrics.update(
+            captured, cold_load_s=cold, load_to_sample_s=cold + metrics["sampling_s"],
+            load_to_first_step_s=cold + metrics["first_step_s"],
+        )
         unload_models()
         pixels = nodes.VAEDecode().decode(vae, {"samples": latent})[0][0].float().cpu()
         if pixels.shape not in ((args.resolution, args.resolution, 3), (args.resolution, args.resolution, 4)):

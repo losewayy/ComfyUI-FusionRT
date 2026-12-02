@@ -35,6 +35,14 @@ python setup.py build_ext --inplace
 
 After updating the plugin, rebuild if ComfyUI reports an incompatible extension ABI or a missing build manifest. The loader keeps GGUF header metadata available while disabling native dispatch.
 
+## GGUF repack cache
+
+Set `FUSIONRT_REPACK_CACHE_DIR` to a private directory on a local disk before starting ComfyUI. Both Direct GGUF loaders share this opt-in cache. The loader enforces `FUSIONRT_REPACK_CACHE_MIB` when publishing a new entry. The default is 8192 MiB, including temporary writes. Reads skip entries larger than the limit. After lowering the limit, a read-only run can leave the directory above the new limit until a write enforces it. Use the same limit for all instances sharing a directory.
+
+Only weights converted to another packed layout are cached. For example, default `Q6_K` loads keep their original layout and do not use the cache. A hit reads and hashes the original tensor, then reads and checks the cached bytes. The key includes both layouts, tensor dimensions and the native source fingerprint and build manifest. On a miss, the CPU repacker runs and publishes its result atomically. Corrupt entries, a busy cache or a disk error fall back to the CPU repacker. Writes may evict the least recently accessed entries.
+
+The cache saves CPU repacking on a hit. Every load still reads the original GGUF, installs weights in ComfyUI and uses the active host staging path. A small quota can evict weights between loads and give few hits. A Windows CPU test using eight synthetic `5376 × 5376` Q4_K weights (124 MiB source, warm OS page cache, three runs per route) measured median times of 126 ms with the cache disabled, 366 ms filling an empty cache and 277 ms with all entries cached. These measurements cover GGUF reads and repacking. Compare `read_hit`, `repack_cpu`, `cache_lookup` and whole-load time across runs before keeping the cache enabled.
+
 ## Test
 
 Run from ComfyUI's Python environment with `COMFYUI_DIR` and `FUSIONRT_DIR` set:
@@ -45,7 +53,7 @@ python tests/bench_dit_vs_gguf.py --case smoke --format Q6_K
 python tests/bench_nvfp4_vs_kitchen.py --comfyui-dir /path/to/ComfyUI --case qwen-attn
 ```
 
-Run `tests/e2e_qwen_image21.py` with the three checkpoint paths and select `--vram-mode legacy` or `--vram-mode dynamic`. Use `--fusionrt-plugin-dir` to test an alternate built checkout. On Windows, `timings.json` records sampled WDDM process-local usage and budget during sampling. Use `--repeats 3` and the `--max-*` flags to set timing, reservation and WDDM gates for the test machine.
+Run `tests/e2e_qwen_image21.py` with the three checkpoint paths and select `--vram-mode legacy` or `--vram-mode dynamic`. Use `--fusionrt-plugin-dir` to test an alternate built checkout. Direct load reports wall time for GGUF headers and model detection, source payload reads, CPU repacks, dense decoding, ComfyUI model installation and cache I/O. The sampler reports wall time in ComfyUI's model loading calls (`host_load_models_s`) and CUDA event time from sampler submission through the first denoise callback (`first_step_s`), which includes preparation and the first denoise step. On Windows, `timings.json` also records sampled WDDM process-local usage and budget during sampling. Use `--repeats 3` and the `--max-*` flags to set timing, reservation and WDDM gates for the test machine.
 
 ## License
 

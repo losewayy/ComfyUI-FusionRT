@@ -354,7 +354,7 @@ class LoaderRegressionTests(ComfyTestCase):
         raw = numerics.make_raw_weight("Q6_K", 3, 256)
         key = "transformer_blocks.0.attn.to_q.weight"
         info = SimpleNamespace(name=key, qtype=14, format_name="Q6_K", shape=(3, 256),
-                               storage_shape=(3, 256), row_bytes=210)
+                               storage_shape=(3, 256), row_bytes=210, nbytes=raw.nbytes)
         report = loader.LoadReport()
         with (
             mock.patch.object(loader, "FORMAT_IDS", {}),
@@ -365,6 +365,60 @@ class LoaderRegressionTests(ComfyTestCase):
                                         "qwen_image", torch.float32, report, repack=True, allow_q6_a=True)
         torch.testing.assert_close(state[key], numerics.gguf_weight_fp32(raw, "Q6_K"))
         self.assertEqual(report.dense_fallback, 1)
+        self.assertEqual(report.payload_bytes, raw.nbytes)
+        self.assertGreater(report.timings_s["dense_decode"], 0)
+
+    def test_repack_cache_keeps_native_codec_bytes_and_storage_lifetime(self):
+        from fusionrt_comfy import loader
+
+        if not self.bridge.is_available():
+            self.skipTest(f"Native CPU codec unavailable: {self.bridge.load_error()}")
+        fingerprint = self.bridge.fusionrt_build_fingerprint()
+        self.assertTrue(fingerprint)
+        raw = numerics.make_raw_weight("Q4_K", 3, 256)
+        key = "transformer_blocks.0.attn.to_q.weight"
+        unchanged = numerics.make_raw_weight("Q6_K", 3, 256)
+        unchanged_key = "transformer_blocks.0.attn.to_k.weight"
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "weights.gguf"
+            writer = gguf.GGUFWriter(path, "wave3_test")
+            writer.add_tensor(key, raw.numpy(), raw_dtype=gguf.GGMLQuantizationType.Q4_K)
+            writer.add_tensor(unchanged_key, unchanged.numpy(), raw_dtype=gguf.GGMLQuantizationType.Q6_K)
+            writer.write_header_to_file()
+            writer.write_kv_data_to_file()
+            writer.write_tensors_to_file()
+            writer.close()
+            cache = loader.RepackCache(directory, 1024**2, fingerprint, self.bridge.fusionrt_build_manifest())
+
+            def materialize(repack=True):
+                report = loader.LoadReport()
+                with path.open("rb") as file:
+                    reader = loader._GGUFReader(file)
+                    entries = {info.name: info for info in reader.tensors}
+                    weights = loader._materialize(reader, entries, "qwen_image", torch.float32,
+                                                  report, repack=repack, allow_q6_a=False, repack_cache=cache)
+                torch.testing.assert_close(weights[unchanged_key]._qdata, unchanged)
+                return weights[key]._qdata, report
+
+            with mock.patch.object(loader, "repack_weight_cpu", wraps=loader.repack_weight_cpu) as repack_calls:
+                cold, cold_report = materialize()
+                warm, warm_report = materialize()
+                raw_weight, raw_report = materialize(repack=False)
+                self.assertEqual(repack_calls.call_count, 1)
+            self.assertEqual((cold_report.repacked, warm_report.repacked, warm_report.raw_packed), (1, 1, 1))
+            self.assertEqual(raw_report.raw_packed, 2)
+            self.assertEqual((cold_report.repack_cpu_calls, warm_report.repack_cpu_calls), (1, 0))
+            self.assertEqual(cold_report.repack_cache_events, {"read_miss": 1, "write_stored": 1})
+            self.assertEqual(warm_report.repack_cache_events, {"read_hit": 1})
+            self.assertEqual(raw_report.repack_cache_events, {})
+            self.assertEqual(warm_report.payload_bytes, raw.nbytes + unchanged.nbytes)
+            self.assertGreater(warm_report.timings_s["payload_read"], 0)
+            self.assertGreater(warm_report.timings_s["cache_lookup"], 0)
+            self.assertEqual(warm_report.timings_s["repack_cpu"], 0)
+            torch.testing.assert_close(raw_weight, raw)
+        # The host can keep or cast cached weights after the files are closed and evicted.
+        self.assertEqual(warm.data_ptr() % 16, 0)
+        torch.testing.assert_close(warm.clone(), cold)
 
     def test_clip_node_passes_optional_projector_and_connector(self):
         from fusionrt_comfy import loader, nodes
@@ -425,7 +479,9 @@ class LoaderRegressionTests(ComfyTestCase):
                         stack.enter_context(mock.patch.object(tokenizer_module, tokenizer_name))
                         clip_load = stack.enter_context(mock.patch.object(loader.sd, "load_text_encoder_state_dicts",
                                                                           side_effect=load_on_meta))
-                        clip, _ = loader.load_gguf_text_encoder([path], family)
+                        clip, report = loader.load_gguf_text_encoder([path], family)
+                        self.assertGreater(report.timings_s["headers"], 0)
+                        self.assertGreater(report.timings_s["host_install"], 0)
                         self.assertIsInstance(clip.patcher, loader.FusionRTModelPatcher)
                         self.assertTrue(clip.patcher.is_clip)
                         self.assertEqual(clip.cond_stage_model.clip, model_name)

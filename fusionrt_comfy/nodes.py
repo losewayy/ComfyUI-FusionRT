@@ -342,6 +342,11 @@ def _log_load_report(node_name, report):
         node_name, report.eligible, report.raw_packed, report.repacked, report.native_dense,
         report.dense_fallback, report.dense_fallback_bytes, report.rejected, report.by_format,
     )
+    _LOG.info(
+        "%s load phases (wall seconds): %s. Read %d source bytes, ran %d CPU repacks. Cache: %s",
+        node_name, {name: round(seconds, 3) for name, seconds in report.timings_s.items()},
+        report.payload_bytes, report.repack_cpu_calls, report.repack_cache_events or "unused",
+    )
 
 
 class FusionRTGGUFLoader:

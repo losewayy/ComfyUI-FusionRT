@@ -7,8 +7,9 @@ import math
 import os
 import re
 import struct
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
+from time import perf_counter
 from typing import Any
 
 import torch
@@ -29,6 +30,7 @@ from .ops_bridge import (
     row_bytes_for,
 )
 from .quant import FusionRTGGUFLayout, FusionRTOps, LoRABypassRecord, attach_lora_bypass, is_fusionrt_tensor, make_packed_tensor
+from .repack_cache import RepackCache
 
 __all__ = [
     "MODEL_POLICIES",
@@ -137,10 +139,28 @@ class LoadReport:
     rejected: int = 0
     by_format: dict[str, int] = field(default_factory=dict)
     dense_fallback_bytes: int = 0
+    payload_bytes: int = 0
+    repack_cpu_calls: int = 0
+    repack_cache_events: dict[str, int] = field(default_factory=dict)
+    timings_s: dict[str, float] = field(default_factory=lambda: dict.fromkeys(
+        ("headers", "payload_read", "repack_cpu", "dense_decode", "host_install", "cache_lookup", "cache_write"), 0.0,
+    ))
 
     def _record(self, category, storage_format):
         setattr(self, category, getattr(self, category) + 1)
         self.by_format[storage_format] = self.by_format.get(storage_format, 0) + 1
+
+    @contextmanager
+    def measure(self, phase):
+        start = perf_counter()
+        try:
+            yield
+        finally:
+            self.timings_s[phase] += perf_counter() - start
+
+    def _cache_event(self, phase, result):
+        name = f"{phase}_{result}"
+        self.repack_cache_events[name] = self.repack_cache_events.get(name, 0) + 1
 
 
 _DENSE_TYPES = {
@@ -520,23 +540,53 @@ def _decode_dense(raw, info, dtype):
     return dense.view(info.shape)
 
 
-def _materialize(reader, entries, family, dtype, report, repack, allow_q6_a, text_encoder=False, *, strict=False):
+def _repack_weight(raw, source, target, n, k, allow_q6_a, cache, report):
+    key = None
+    if cache is not None:
+        with report.measure("cache_lookup"):
+            try:
+                key = cache.key(memoryview(raw.numpy()).cast("B"), source, target, n, k)
+            except RuntimeError:  # NumPy may be unavailable in a minimal host.
+                report._cache_event("read", "unavailable")
+            else:
+                row_bytes = row_bytes_for(target, k)
+                payload, result = cache.read(key, n * row_bytes)
+                report._cache_event("read", result)
+                if payload is not None:
+                    packed = torch.frombuffer(payload, dtype=torch.uint8).view(n, row_bytes)
+                    # Keep the CPU repacker's base-pointer contract for cached weights.
+                    return (packed if packed.data_ptr() % 16 == 0 else packed.clone()), target
+
+    with report.measure("repack_cpu"):
+        packed, actual = repack_weight_cpu(raw, source, n, k, dst_format=target, allow_q6_a=allow_q6_a)
+    report.repack_cpu_calls += 1
+    if key is not None and actual == target:
+        with report.measure("cache_write"):
+            result = cache.write(key, memoryview(packed.numpy()).cast("B"))
+            report._cache_event("write", result)
+    return packed, actual
+
+
+def _materialize(
+    reader, entries, family, dtype, report, repack, allow_q6_a, text_encoder=False, *, strict=False, repack_cache=None,
+):
     state = {}
     for key, info in entries.items():
         try:
-            if info.qtype in _DENSE_TYPES:
+            with report.measure("payload_read"):
                 raw = reader.read_tensor(info)
+            report.payload_bytes += info.nbytes
+            if info.qtype in _DENSE_TYPES:
                 state[key] = raw.view(_DENSE_TYPES[info.qtype][1]).view(info.shape)
                 report._record("native_dense", info.format_name)
                 continue
 
-            raw = reader.read_tensor(info)
             if _packed_entry(key, info, family, text_encoder):
                 n, k = info.shape
                 raw = raw.view(n, info.row_bytes)
                 target = repacked_format(info.format_name, n, k, allow_q6_a) if repack else info.format_name
                 if target != info.format_name:
-                    raw, target = repack_weight_cpu(raw, info.format_name, n, k, dst_format=target, allow_q6_a=allow_q6_a)
+                    raw, target = _repack_weight(raw, info.format_name, target, n, k, allow_q6_a, repack_cache, report)
                 state[key] = make_packed_tensor(raw, info.shape, dtype, target, strict=strict)
                 report.eligible += 1
                 report._record("repacked" if target != info.format_name else "raw_packed", target)
@@ -546,7 +596,8 @@ def _materialize(reader, entries, family, dtype, report, repack, allow_q6_a, tex
                         _H3_FP32.fullmatch(key) or ("adaln_t_table" in entries and _H3_CURVE.fullmatch(key))
                     )
                 ) or (text_encoder and key.startswith("text_connector."))
-                dense = _decode_dense(raw, info, torch.float32 if native_fp32 else dtype)
+                with report.measure("dense_decode"):
+                    dense = _decode_dense(raw, info, torch.float32 if native_fp32 else dtype)
                 state[key] = dense
                 report._record("dense_fallback", info.format_name)
                 report.dense_fallback_bytes += dense.nbytes
@@ -714,6 +765,10 @@ def load_gguf_diffusion_model(
     if dtype not in (torch.float16, torch.bfloat16, torch.float32):
         raise ValueError("GGUF dequant_dtype must be torch.float16, torch.bfloat16 or torch.float32.")
     load_device = model_management.get_torch_device()
+    repack_cache = RepackCache.from_environment(
+        ops_bridge.fusionrt_build_fingerprint, ops_bridge.fusionrt_build_manifest,
+    ) if repack else None
+    headers_start = perf_counter()
     with open(path, "rb") as file:
         reader = _GGUFReader(file)
         entries, family = _diffusion_entries(reader)
@@ -738,8 +793,12 @@ def load_gguf_diffusion_model(
         if not detected or detected.get("image_model") != _DETECTOR_FAMILY[family]:
             raise ValueError(f"ComfyUI could not identify a canonical {family} diffusion checkpoint.")
         _require_device_for_packed(load_device, entries.items(), family)
-        state = _materialize(reader, entries, family, dtype, report, repack, allow_q6_a, strict=strict)
+        report.timings_s["headers"] = perf_counter() - headers_start
+        state = _materialize(
+            reader, entries, family, dtype, report, repack, allow_q6_a, strict=strict, repack_cache=repack_cache,
+        )
 
+    host_start = perf_counter()
     native = sd.load_diffusion_model_state_dict(
         state, model_options={"custom_operations": _GGUFLoadOps, "load_device": load_device},
         metadata=metadata, disable_dynamic=disable_dynamic,
@@ -752,6 +811,7 @@ def load_gguf_diffusion_model(
         native, _reload_diffusion, (path, repack, allow_q6_a, dequant_dtype, attention_mode, strict),
     )
     configure_attention(patcher, attention_mode)
+    report.timings_s["host_install"] = perf_counter() - host_start
     return patcher, report
 
 
@@ -948,6 +1008,10 @@ def load_gguf_text_encoder(
         family = "minimax_h3_image"
     report = LoadReport()
     load_device = model_management.text_encoder_device()
+    repack_cache = RepackCache.from_environment(
+        ops_bridge.fusionrt_build_fingerprint, ops_bridge.fusionrt_build_manifest,
+    ) if repack else None
+    headers_start = perf_counter()
     with ExitStack() as stack:
         readers = [_GGUFReader(stack.enter_context(open(path, "rb"))) for path in paths]
         entries = _text_entries(readers, family)
@@ -956,14 +1020,16 @@ def load_gguf_text_encoder(
         _require_device_for_packed(
             load_device, ((key, info) for key, (_, info) in entries.items()), family, text_encoder=True,
         )
+        report.timings_s["headers"] = perf_counter() - headers_start
         state = {}
         for reader in readers:
             reader_entries = {key: info for key, (owner, info) in entries.items() if owner is reader}
             state.update(_materialize(
                 reader, reader_entries, family, torch.float16, report, repack, allow_q6_a, text_encoder=True,
-                strict=strict,
+                strict=strict, repack_cache=repack_cache,
             ))
 
+    host_start = perf_counter()
     state = _text_host_keys(state, expected_te, merged_qkv)
     if getattr(sd.detect_te_model(state), "name", None) != expected_te:
         raise ValueError(f"ComfyUI could not identify the GGUF as {expected_te}. Check encoder and vision weights.")
@@ -980,6 +1046,7 @@ def load_gguf_text_encoder(
     clip.patcher = _adopt_native_patcher(
         clip.patcher, _reload_text, (tuple(paths), family, repack, allow_q6_a, embedding_directory, strict),
     )
+    report.timings_s["host_install"] = perf_counter() - host_start
     return clip, report
 
 

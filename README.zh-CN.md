@@ -37,6 +37,14 @@ python setup.py build_ext --inplace
 
 更新插件后，若 ComfyUI 提示扩展 ABI 不兼容或缺少构建清单，重新编译扩展。此时仍可读取 GGUF 文件头，原生算子不可用。
 
+## GGUF 重排缓存
+
+启动 ComfyUI 前，将 `FUSIONRT_REPACK_CACHE_DIR` 设为本地磁盘上的私有目录，即可启用两个原生 GGUF 加载器共用的重排缓存。发布新条目时按 `FUSIONRT_REPACK_CACHE_MIB` 执行配额，默认 8192 MiB，包含缓存条目和临时写入。读取会跳过超过配额的单个条目。降低配额后，若后续只有读取，缓存目录总量可持续超标，直到下一次写入时执行清理。共用目录的实例应使用相同配额。
+
+缓存只保存实际重排的权重。例如，默认的 `Q6_K` 保留原有布局，不使用缓存。每次命中仍会读取并计算原始权重的哈希，再读取和校验缓存内容。缓存键还包含原布局、目标布局、张量尺寸及原生扩展的源码指纹和构建清单。未命中时执行 CPU 重排并原子发布结果。缓存损坏、正被占用或磁盘出错时，回源执行 CPU 重排。写入可能淘汰最近最少访问的条目。
+
+命中缓存可省去 CPU 重排。每次加载仍需读取原始 GGUF、在 ComfyUI 中装载权重，并由当前显存模式管理权重传输。配额过小可能使权重在下次加载前被淘汰。在 Windows 上用 CPU 测试 8 个合成的 `5376 × 5376` Q4_K 权重（原始数据 124 MiB，预热系统页缓存，每种路径测三轮），读取和重排阶段的耗时中位数分别为关闭缓存 126 ms、写入空缓存 366 ms、全部命中 277 ms。可结合 `read_hit`、`repack_cpu`、`cache_lookup` 与整次加载耗时判断是否值得启用。
+
 ## 测试
 
 激活 ComfyUI 的 Python 环境，设置 `COMFYUI_DIR` 与 `FUSIONRT_DIR` 后运行：
@@ -47,7 +55,7 @@ python tests/bench_dit_vs_gguf.py --case smoke --format Q6_K
 python tests/bench_nvfp4_vs_kitchen.py --comfyui-dir /path/to/ComfyUI --case qwen-attn
 ```
 
-运行 `tests/e2e_qwen_image21.py` 时传入三个模型文件路径，并选择 `--vram-mode legacy` 或 `--vram-mode dynamic`。用 `--fusionrt-plugin-dir` 测试另一个已构建的插件目录。Windows 下的 `timings.json` 会记录采样期间本进程的 WDDM 本地显存用量和预算。用 `--repeats 3` 重复测试，再用 `--max-*` 为测试机器设置耗时、显存预留和 WDDM 门禁。
+运行 `tests/e2e_qwen_image21.py` 时传入三个模型文件路径，并选择 `--vram-mode legacy` 或 `--vram-mode dynamic`。用 `--fusionrt-plugin-dir` 测试另一个已构建的插件目录。原生 GGUF 加载会报告文件头解析与模型识别、权重读取、CPU 重排、稠密解码、ComfyUI 模型装载和缓存读写的实际耗时。采样阶段会报告 ComfyUI 模型加载调用耗时（`host_load_models_s`），并用 CUDA 事件记录从提交采样到第一次去噪回调的耗时（`first_step_s`），覆盖采样准备及首次去噪。Windows 下的 `timings.json` 还会记录采样期间本进程的 WDDM 本地显存用量和预算。用 `--repeats 3` 重复测试，再用 `--max-*` 为测试机器设置耗时、显存预留和 WDDM 门禁。
 
 ## License
 
