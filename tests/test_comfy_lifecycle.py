@@ -270,6 +270,23 @@ class Nvfp4CacheTests(ComfyTestCase):
 
 
 class LoaderRegressionTests(ComfyTestCase):
+    def test_conv3d_load_unflattens_only_the_leading_dimensions(self):
+        from fusionrt_comfy.loader import _GGUFLoadOps
+
+        model = nn.Sequential(_GGUFLoadOps.Conv3d(3, 5, (2, 4, 6), bias=False))
+        key = "0.weight"
+        value = torch.arange(5 * 3 * 2 * 4 * 6, dtype=torch.float32).reshape(5, 3, 2, 4, 6)
+        state = {key: value.flatten(0, 1)}
+        for assign in (False, True):
+            model.load_state_dict(state, assign=assign)
+            torch.testing.assert_close(model[0].weight, value)
+            self.assertEqual(state[key].shape, (15, 2, 4, 6))
+        for wrong in (value.reshape(15, 4, 2, 6), state[key][:-1]):
+            with self.assertRaisesRegex(RuntimeError, "size mismatch"):
+                model.load_state_dict({key: wrong})
+        with self.assertRaisesRegex(RuntimeError, "size mismatch"):
+            nn.Conv3d(3, 5, (2, 4, 6), bias=False).load_state_dict({"weight": state[key]})
+
     def test_loader_uses_gguf_decoder_for_format_absent_from_native_table(self):
         from fusionrt_comfy import loader
 
@@ -339,7 +356,11 @@ class LoaderRegressionTests(ComfyTestCase):
                             for key, value in source.items()
                         ])
                         stack.enter_context(mock.patch.object(loader, "_GGUFReader", return_value=reader))
-                        stack.enter_context(mock.patch.object(loader, "_materialize", return_value=dict(source)))
+                        materialized = dict(source)
+                        if model_name == "qwen3vl_32b":
+                            key = "visual.patch_embed.proj.weight"
+                            materialized[key] = source[key].flatten(0, 1)
+                        stack.enter_context(mock.patch.object(loader, "_materialize", return_value=materialized))
                         stack.enter_context(mock.patch.object(tokenizer_module, tokenizer_name))
                         clip_load = stack.enter_context(mock.patch.object(loader.sd, "load_text_encoder_state_dicts",
                                                                           side_effect=load_on_meta))
@@ -351,6 +372,8 @@ class LoaderRegressionTests(ComfyTestCase):
                         self.assertEqual(actual.model.layers[0].self_attn.merged_qkv, fused)
                         self.assertEqual(actual.model.layers[0].mlp.merged_mlp, fused)
                         self.assertEqual(actual.state_dict().keys(), source.keys())
+                        self.assertEqual(actual.state_dict()["visual.patch_embed.proj.weight"].shape,
+                                         source["visual.patch_embed.proj.weight"].shape)
                         if fused and model_name == "qwen3vl_32b":
                             host_state = clip_load.call_args.args[0][0]
                             self.assertNotIn("model.layers.49.self_attn.q_proj.weight", host_state.keys())
@@ -758,6 +781,12 @@ class CudaLifecycleTests(ComfyTestCase):
                 packed.assert_called_once()
                 model["eligible"].weight.patches = []
 
+                # A foreign GGMLTensor cannot safely use the raw-byte path
+                # when the host later assigns it a VBAR allocation.
+                with mock.patch.object(model["eligible"], "_v", object(), create=True):
+                    torch.testing.assert_close(model["eligible"](x), expected["eligible"], rtol=0, atol=0)
+                    packed.assert_called_once()
+
                 # The staging scope must release the weight even if the packed op fails.
                 with mock.patch.object(self.ops, "uncast_bias_weight", wraps=self.ops.uncast_bias_weight) as release:
                     packed.side_effect = RuntimeError("injected packed kernel failure")
@@ -1088,6 +1117,32 @@ class SolLifecycleTests(ComfyTestCase):
         self.assertFalse(vae.patcher.injections)
         self.assertIs(layer.attention, original)
         self.assertIn("Using native Sol attention", "\n".join(logs.output))
+
+    def test_sol_uses_shared_attention_capability_without_registration(self):
+        from fusionrt_comfy import attention
+
+        vae = self.make_vae()
+        layer = vae.first_stage_model.decoder.blocks[0].attn
+        original = layer.attention
+        q = torch.randn(1, 32, 3, 64, dtype=torch.float16)
+        k, v = (torch.randn(1, 32, 5, 64, dtype=q.dtype) for _ in range(2))
+        fused = torch.zeros_like(q)
+        with (
+            mock.patch.object(attention, "_valid_input", return_value=True),
+            mock.patch.object(self.bridge, "attention_capabilities", return_value=self.bridge.ATTENTION_NATIVE),
+            mock.patch.object(self.bridge, "attention_noncausal", return_value=fused) as kernel,
+        ):
+            clone, _ = self.accel.apply_sol_vae_acceleration(vae)
+            self.assertIsNot(clone, vae)
+            clone.patcher.inject_model()
+            try:
+                torch.testing.assert_close(layer.attention(q, k, v), torch.zeros(1, 3, 2048, dtype=q.dtype))
+                kernel.assert_called_once_with(q, k, v, scale=0.0, lowprec=False)
+                kernel.return_value = None
+                torch.testing.assert_close(layer.attention(q, k, v), original(q, k, v))
+            finally:
+                clone.patcher.eject_model()
+        self.assertIs(layer.attention, original)
 
     def test_convrot_requires_explicit_override_and_compatible_candidate(self):
         vae = self.make_vae()

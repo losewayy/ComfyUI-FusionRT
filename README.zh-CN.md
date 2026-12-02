@@ -15,7 +15,9 @@
 ## 功能范围与当前状态
 
 - **原生 GGUF 加载器（`FusionRT GGUF Loader`）**：复用 ComfyUI 原生 `QuantizedTensor`，让支持的 DiT 线性层权重在 CUDA 上保持紧致打包存储，支持 CPU 锁页内存与 LowVRAM 卸载（覆盖 `Q4_K`/`Q4_KA`、`Q5_K`/`Q5_KA`、`Q6_K`/`Q6_A`、`Q8_0`/`Q8_A`、`Q4_0`/`Q4_A`、`Q4_1`、`Q3_K`、`Q2_K`、`Q8_K`、`MXFP4`、`IQ*`、`TQ*`、`PQ2_0`、`PTQ1_0`、`NVFP4`、`NVFP4_SCALED`、`F8_E4M3`、`F8_E5M2`）。
-- **工作流适配节点**：`Apply FusionRT Ops` 可接管现有 `ComfyUI-GGUF` 工作流里支持的线性层；`FusionRT LoRA Bypass` 在不拆包底座权重的前提下叠加 LoRA 更新；另附 `FusionRT GGUF CLIP Loader` 与可选的 `Apply FusionRT Sol VAE` 钩子。
+- **原生显存管理**：FusionRT 的扩散模型和 CLIP GGUF 加载器沿用 ComfyUI 当前的显存模式。启用动态显存时，打包权重使用 AIMDO 异步卸载；设置 `--disable-dynamic-vram` 时，使用旧版显存管理。两种模式下，`FusionRT LoRA Bypass` 都能在不解包底座权重的情况下叠加 LoRA 更新。
+- **工作流适配节点**：`Apply FusionRT Ops` 加速符合条件的 `ComfyUI-GGUF` 线性层，不绕过 ComfyUI 管理的权重。需要原生打包权重卸载时，使用 `FusionRT GGUF Loader`。
+- **可选注意力加速**：两个 MODEL 节点均提供 `attention_mode`。`auto` 在支持时使用 FusionRT 原精度非因果注意力，并保留已有后端设置；`fusionrt` 优先使用 FusionRT，`fusionrt_lowprec` 使用 INT8 Q/K，`default` 由 ComfyUI 或其他节点选择后端。`Apply FusionRT Sol VAE` 对支持的非量化解码窗口使用同一原精度内核，ConvRot INT8 继续使用原有后端。FusionRT 版本或输入不受支持时，回退到原有实现，不复制 Q/K/V。
 - **原生 `NVFP4`（`sm_120+`）**：在使用标准 ComfyUI 加载器后开启 `Apply FusionRT Ops` 的 `nvfp4` 选项，可将无偏置的 BF16/FP16 线性层派发到 `ops_bridge.nvfp4_*` cuBLASLt FP4 核函数。临界值舍入可能与 `comfy-kitchen` 略有微小差异，且动态激活缩放目前需要一次设备到主机的标量回读。
 - **实测对照基线**：已在 `Qwen-Image-2.1` `Q6_K`（1024x1024、Euler Simple 8 步、CFG 4）以及 `FLUX.2-klein-4b-nvfp4` 单步/层投影上对照 `ComfyUI-GGUF` 与 `comfy-kitchen` 完成数值与端到端验证。
 - **已知限制**：已紧致打包的模型不支持通过 ComfyUI `Model Save` 节点导出权重；第三方外部扩散模型（如 `MiniMax-H3`、`MiniMax-H3-Image`、`MOSS-Image`）能否加载依赖上游 ComfyUI 原生宿主支持。

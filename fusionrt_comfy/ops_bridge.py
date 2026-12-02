@@ -1,7 +1,8 @@
-"""Python entry points for the FusionRT packed-weight extension."""
+"""Python entry points for the FusionRT CUDA extension."""
 
 import logging
 from collections import Counter
+from functools import lru_cache
 from importlib import import_module
 from operator import index
 
@@ -298,6 +299,31 @@ def dequantize_weight(
     native = _require_extension()
     format_id = _native_format_id(storage_format)
     return native.dequantize_weight(packed_weight, format_id, out_features, in_features, dtype)
+
+
+ATTENTION_NATIVE = 1 << 0
+ATTENTION_INT8_QK = 1 << 1
+
+
+@lru_cache(maxsize=32)
+def _attention_caps(check, device_index):
+    return int(check(device_index))
+
+
+def attention_capabilities(device) -> int:
+    check = getattr(_C, "attention_capabilities", None)
+    if check is None or not callable(getattr(_C, "attention_noncausal", None)):
+        return 0
+    try:
+        return _attention_caps(check, _cuda_device_index(device))
+    except (AssertionError, IndexError, RuntimeError, TypeError, ValueError):
+        return 0
+
+
+def attention_noncausal(q, k, v, *, scale=0.0, lowprec=False):
+    """Submit BHLD attention on the current CUDA stream; None means unsupported."""
+    run = getattr(_C, "attention_noncausal", None)
+    return run(q, k, v, scale, lowprec) if run is not None else None
 
 
 def nvfp4_device_supported(device: torch.device | str | int | None = None) -> bool:

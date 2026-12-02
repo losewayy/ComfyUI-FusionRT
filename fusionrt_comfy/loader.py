@@ -14,10 +14,11 @@ from typing import Any
 import torch
 
 from comfy import lora, lora_convert, model_detection, model_management, sd, utils
-from comfy.model_patcher import ModelPatcher, get_key_weight
+from comfy.model_patcher import ModelPatcher, ModelPatcherDynamic, get_key_weight
 from comfy.weight_adapter.lora import LoRAAdapter
 
 from . import _extension_unavailable_message, ops_bridge
+from .attention import configure_attention
 from .ops_bridge import (
     FORMAT_IDS,
     FORMAT_SPECS,
@@ -543,6 +544,32 @@ def _materialize(reader, entries, family, dtype, report, repack, allow_q6_a, tex
     return state
 
 
+def _reconcile_conv3d_weight(state, key, target_shape):
+    """Undo GGUF's four-axis limit when only the two leading axes were folded."""
+    weight = state.get(key)
+    if weight is None or weight.ndim != 4 or len(target_shape) != 5:
+        return
+    if (
+        weight.numel() == math.prod(target_shape)
+        and weight.shape[0] == target_shape[0] * target_shape[1]
+        and tuple(weight.shape[1:]) == tuple(target_shape[2:])
+    ):
+        state[key] = weight.reshape(target_shape)
+
+
+class _GGUFLoadOps(FusionRTOps):
+    class Conv3d(FusionRTOps.Conv3d):
+        def _load_from_state_dict(
+            self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+        ):
+            # Only the constructed layer knows the expected output channels,
+            # groups and kernel geometry. Other load paths stay untouched.
+            _reconcile_conv3d_weight(state_dict, prefix + "weight", self.weight.shape)
+            super()._load_from_state_dict(
+                state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs,
+            )
+
+
 def _patch_key(key):
     return key if isinstance(key, str) else key[0]
 
@@ -585,9 +612,10 @@ class FusionRTModelPatcher(ModelPatcher):
         if is_fusionrt_tensor(weight):
             if self.patches.get(key) or self.weight_wrapper_patches.get(key):
                 self._guard_packed_patch(key)
-            if force_cast and device_to is not None:
-                return weight.to(device=device_to) if return_weight else weight
-            return weight
+            if not force_cast:
+                return weight
+            # Dynamic load eagerly places small parameters; larger ones are cast
+            # by ComfyUI into its streamed VBAR buffers on demand.
         return super().patch_weight_to_device(key, device_to, inplace_update, return_weight, force_cast)
 
     def patch_cached_hook_weights(self, cached_weights, key, memory_counter):
@@ -600,17 +628,22 @@ class FusionRTModelPatcher(ModelPatcher):
         return super().patch_hook_weight_to_device(hooks, combined_patches, key, original_weights, memory_counter)
 
 
+class FusionRTModelPatcherDynamic(FusionRTModelPatcher, ModelPatcherDynamic):
+    def clone(self, disable_dynamic=False, model_override=None, force_deepcopy=False):
+        clone = super().clone(disable_dynamic, model_override, force_deepcopy)
+        if not isinstance(clone, FusionRTModelPatcher):
+            # Host delegates and CPU fallback can return a plain ModelPatcher.
+            # Retain the packed-weight guards on these clones too.
+            clone.__class__ = FusionRTModelPatcher
+        return clone
+
+
 def _adopt_native_patcher(native, reload_factory, reload_args):
-    if native.is_dynamic():
-        raise RuntimeError("Host returned a dynamic patcher for a FusionRT GGUF load.")
-    patcher = FusionRTModelPatcher(
-        native.model, native.load_device, native.offload_device, native.size,
-        weight_inplace_update=native.weight_inplace_update, fast_disk=native.fast_disk,
-    )
-    # The native constructors install device options and CLIP hook state before returning.
-    vars(patcher).update(vars(native))
-    patcher.cached_patcher_init = (reload_factory, reload_args)
-    return patcher
+    # Keep the initialized patcher itself: AIMDO registers its object identity
+    # with the model, and replacing it would run the native destructor early.
+    native.__class__ = FusionRTModelPatcherDynamic if native.is_dynamic() else FusionRTModelPatcher
+    native.cached_patcher_init = (reload_factory, reload_args)
+    return native
 
 
 def _validate_loaded_linears(module, report, *, text_encoder=False):
@@ -647,8 +680,11 @@ def _text_aux_hint(keys):
     return hint
 
 
-def _reload_diffusion(path, repack, allow_q6_a, dtype, *, disable_dynamic=True):
-    return load_gguf_diffusion_model(path, repack=repack, allow_q6_a=allow_q6_a, dequant_dtype=dtype)[0]
+def _reload_diffusion(path, repack, allow_q6_a, dtype, attention_mode, *, disable_dynamic=False):
+    return load_gguf_diffusion_model(
+        path, repack=repack, allow_q6_a=allow_q6_a, dequant_dtype=dtype, attention_mode=attention_mode,
+        disable_dynamic=disable_dynamic,
+    )[0]
 
 
 def load_gguf_diffusion_model(
@@ -657,6 +693,8 @@ def load_gguf_diffusion_model(
     repack: bool = True,
     allow_q6_a: bool = False,
     dequant_dtype: torch.dtype | None = None,
+    attention_mode: str = "auto",
+    disable_dynamic: bool = False,
 ) -> tuple[ModelPatcher, LoadReport]:
     report = LoadReport()
     dtype = torch.bfloat16 if dequant_dtype is None else dequant_dtype
@@ -688,13 +726,14 @@ def load_gguf_diffusion_model(
         state = _materialize(reader, entries, family, dtype, report, repack, allow_q6_a)
 
     native = sd.load_diffusion_model_state_dict(
-        state, model_options={"custom_operations": FusionRTOps}, metadata=metadata, disable_dynamic=True,
+        state, model_options={"custom_operations": _GGUFLoadOps}, metadata=metadata, disable_dynamic=disable_dynamic,
     )
     if native is None:
         raise ValueError(f"ComfyUI could not load the detected {family} diffusion model.")
     _validate_loaded_linears(native.model.diffusion_model, report)
     _validate_required_keys(native.model.diffusion_model, entries)
-    patcher = _adopt_native_patcher(native, _reload_diffusion, (path, repack, allow_q6_a, dequant_dtype))
+    patcher = _adopt_native_patcher(native, _reload_diffusion, (path, repack, allow_q6_a, dequant_dtype, attention_mode))
+    configure_attention(patcher, attention_mode)
     return patcher, report
 
 
@@ -865,9 +904,10 @@ def _text_host_keys(state, expected_te, merged_qkv):
     return utils.state_dict_prefix_replace(state, {"visual.": "model.visual."})
 
 
-def _reload_text(paths, family, repack, allow_q6_a, embedding_directory, *, disable_dynamic=True):
+def _reload_text(paths, family, repack, allow_q6_a, embedding_directory, *, disable_dynamic=False):
     clip, _ = load_gguf_text_encoder(
         list(paths), family, repack=repack, allow_q6_a=allow_q6_a, embedding_directory=embedding_directory,
+        disable_dynamic=disable_dynamic,
     )
     return clip.patcher
 
@@ -879,6 +919,7 @@ def load_gguf_text_encoder(
     repack: bool = True,
     allow_q6_a: bool = False,
     embedding_directory: str | None = None,
+    disable_dynamic: bool = False,
 ) -> tuple[Any, LoadReport]:
     if not paths:
         raise ValueError("Provide a GGUF text encoder path.")
@@ -902,12 +943,12 @@ def load_gguf_text_encoder(
     state = _text_host_keys(state, expected_te, merged_qkv)
     if getattr(sd.detect_te_model(state), "name", None) != expected_te:
         raise ValueError(f"ComfyUI could not identify the GGUF as {expected_te}. Check encoder and vision weights.")
-    options = {"custom_operations": FusionRTOps, "initial_device": torch.device("cpu")}
+    options = {"custom_operations": _GGUFLoadOps, "initial_device": torch.device("cpu")}
     if merged_qkv or merged_mlp:
         options[f"{expected_te.lower()}_model_config"] = {"merged_qkv": merged_qkv, "merged_mlp": merged_mlp}
     clip = sd.load_text_encoder_state_dicts(
         [state], embedding_directory=embedding_directory, clip_type=clip_type,
-        model_options=options, disable_dynamic=True,
+        model_options=options, disable_dynamic=disable_dynamic,
     )
     _validate_loaded_linears(clip.cond_stage_model, report, text_encoder=True)
     transformer = getattr(clip.cond_stage_model, clip.cond_stage_model.clip).transformer

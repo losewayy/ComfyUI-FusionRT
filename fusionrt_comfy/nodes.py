@@ -13,6 +13,8 @@ import folder_paths
 from comfy.model_patcher import ModelPatcher
 from comfy.patcher_extension import PatcherInjection
 
+from .attention import ATTENTION_MODES, configure_attention
+
 
 _LOG = logging.getLogger(__name__)
 _APPLY_KEY = "fusionrt_apply_ops"
@@ -27,6 +29,10 @@ _DEQUANT_DTYPES = {
     "fp32": torch.float32,
 }
 _MISSING = object()
+_ATTENTION_INPUT = (list(ATTENTION_MODES), {
+    "default": "auto",
+    "tooltip": "Use FusionRT non-causal attention when supported. fusionrt_lowprec uses INT8 Q/K; default leaves other attention backends in control.",
+})
 
 
 def _register_gguf_folders():
@@ -145,7 +151,11 @@ def _dense_bias(module):
 
 def _has_ggml_patches(patcher, path, module):
     if (
+        # A foreign GGMLTensor isn't a Kitchen layout. Its raw view cannot
+        # participate in the host's VBAR geometry or borrow a prefetched buffer.
         hasattr(module, "_v")
+        or getattr(module, "weight_lowvram_function", None)
+        or getattr(module, "bias_lowvram_function", None)
         or getattr(module, "weight_function", ())
         or getattr(module, "bias_function", ())
         or getattr(module.weight, "patches", ())
@@ -224,7 +234,9 @@ def _get_apply_injection(patcher):
     return injections[0] if injections else patcher.get_attachment(_APPLY_KEY)
 
 
-def apply_fusionrt_ops(model: ModelPatcher, strict: bool = False, nvfp4: bool = False) -> tuple[ModelPatcher, dict]:
+def apply_fusionrt_ops(
+    model: ModelPatcher, strict: bool = False, nvfp4: bool = False, attention_mode: str = "auto",
+) -> tuple[ModelPatcher, dict]:
     """Clone a MODEL and schedule its compatible packed Linear hooks."""
     from . import _extension_unavailable_message, nvfp4 as native_fp4, ops_bridge
     from .quant import FusionRTOps, is_fusionrt_tensor
@@ -234,7 +246,10 @@ def apply_fusionrt_ops(model: ModelPatcher, strict: bool = False, nvfp4: bool = 
         isinstance(module, FusionRTOps.Linear) or is_fusionrt_tensor(getattr(module, "weight", None))
         for module in model.model.modules()
     ):
-        return model.clone(), stats
+        with model.use_ejected():
+            clone = model.clone()
+        configure_attention(clone, attention_mode)
+        return clone, stats
 
     paths = []
     fp4_paths = []
@@ -270,6 +285,7 @@ def apply_fusionrt_ops(model: ModelPatcher, strict: bool = False, nvfp4: bool = 
             paths.append(path)
             by_format[packed[1]] += 1
 
+    configure_attention(clone, attention_mode)
     stats.update(eligible=len(paths) + len(fp4_paths), by_format=dict(by_format))
     injections = []
     if has_nvfp4_linear:
@@ -280,7 +296,7 @@ def apply_fusionrt_ops(model: ModelPatcher, strict: bool = False, nvfp4: bool = 
             stats["injected"] += len(fp4_paths)
         stats["demoted"] += len(fp4_paths) - stats["injected"]
 
-    if paths and not model.is_dynamic() and ops_bridge.is_cuda_device_supported(model.load_device):
+    if paths and ops_bridge.is_cuda_device_supported(model.load_device):
         injections.append(_ggml_injection(tuple(paths), ops_bridge, supported_formats))
         stats["injected"] += len(paths)
     else:
@@ -298,8 +314,6 @@ def apply_fusionrt_ops(model: ModelPatcher, strict: bool = False, nvfp4: bool = 
             reason += ". For ComfyUI-GGUF, install its Python 'gguf' package in ComfyUI's environment"
     elif not paths:
         reason = "all ComfyUI-GGUF layers are already patched or have unsupported formats or shapes. Try an unpatched GGUF or use FusionRT GGUF Loader"
-    elif model.is_dynamic():
-        reason = "the source uses dynamic VRAM. Restart ComfyUI with --disable-dynamic-vram and reload the GGUF"
     elif not ops_bridge.is_available():
         reason = _extension_unavailable_message()
     else:
@@ -307,7 +321,7 @@ def apply_fusionrt_ops(model: ModelPatcher, strict: bool = False, nvfp4: bool = 
         reason = f"packed CUDA is unavailable for the MODEL's load device ({detail.rstrip('.')})"
     if strict:
         raise RuntimeError(f"Apply FusionRT Ops (strict): {reason.rstrip('.')}. Disable strict to keep the original model operations.")
-    _LOG.info("Apply FusionRT Ops: %s. Using the original model operations.", reason.rstrip("."))
+    _LOG.info("Apply FusionRT Ops: %s. Using the original Linear operations.", reason.rstrip("."))
     return clone, stats
 
 
@@ -335,10 +349,11 @@ class FusionRTGGUFLoader:
                 "repack_for_mmq": ("BOOLEAN", {"default": True, "tooltip": "Rearrange eligible weights on the CPU for the packed CUDA kernel."}),
                 "dequant_dtype": (list(_DEQUANT_DTYPES), {"default": "default", "tooltip": "Precision for quantized weights that must be loaded dense."}),
                 "repack_q6_a": ("BOOLEAN", {"default": False, "tooltip": "Repack Q6_K as Q6_A when repacking is enabled. This uses more storage."}),
+                "attention_mode": _ATTENTION_INPUT,
             },
         }
 
-    def load_unet(self, unet_name, repack_for_mmq=True, dequant_dtype="default", repack_q6_a=False):
+    def load_unet(self, unet_name, repack_for_mmq=True, dequant_dtype="default", repack_q6_a=False, attention_mode="auto"):
         from .loader import load_gguf_diffusion_model
 
         model, report = load_gguf_diffusion_model(
@@ -346,6 +361,7 @@ class FusionRTGGUFLoader:
             repack=repack_for_mmq,
             allow_q6_a=repack_q6_a,
             dequant_dtype=_DEQUANT_DTYPES[dequant_dtype],
+            attention_mode=attention_mode,
         )
         _log_load_report("FusionRT GGUF Loader", report)
         return (model,)
@@ -396,11 +412,12 @@ class FusionRTApplyOps:
             "optional": {
                 "strict": ("BOOLEAN", {"default": False, "tooltip": "Raise an error if packed acceleration cannot be scheduled. Otherwise keep the original operations."}),
                 "nvfp4": ("BOOLEAN", {"default": False, "tooltip": "Enable FusionRT cuBLASLt on eligible native NVFP4 linears. FP4 rounding at quantization ties can differ from ComfyUI."}),
+                "attention_mode": _ATTENTION_INPUT,
             },
         }
 
-    def apply_ops(self, model, strict=False, nvfp4=False):
-        model, stats = apply_fusionrt_ops(model, strict=strict, nvfp4=nvfp4)
+    def apply_ops(self, model, strict=False, nvfp4=False, attention_mode="auto"):
+        model, stats = apply_fusionrt_ops(model, strict=strict, nvfp4=nvfp4, attention_mode=attention_mode)
         _LOG.info(
             "Apply FusionRT Ops: %d eligible, %d scheduled, %d demoted, formats %s",
             stats["eligible"], stats["injected"], stats["demoted"], stats["by_format"],

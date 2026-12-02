@@ -9,6 +9,9 @@
 
 #include "fusionrt/dit_ops.h"
 #include "fusionrt/nvfp4_ops.h"
+#if __has_include("fusionrt/ops.h")
+#include "fusionrt/ops.h"
+#endif
 #include "fusionrt/repack.h"
 #include "fusionrt/tensor.h"
 #include "fusionrt/weight_codec.h"
@@ -441,6 +444,58 @@ py::list supported_formats() {
     return table;
 }
 
+#ifdef FUSIONRT_OPS_ATTENTION_CAP_NATIVE
+uint32_t attention_capabilities(int device) {
+    uint32_t caps = 0;
+    if (!is_cuda_device_supported(device) || fusionrt_ops_attention_capabilities_v1(device, &caps) != FUSIONRT_OPS_OK)
+        return 0;
+    return caps;
+}
+
+std::optional<at::Tensor> attention_noncausal(const at::Tensor& q, const at::Tensor& k,
+                                               const at::Tensor& v, float scale, bool lowprec) {
+    if (!q.is_cuda() || q.dim() != 4 || (q.size(3) != 64 && q.size(3) != 128) ||
+        (q.scalar_type() != at::kHalf && q.scalar_type() != at::kBFloat16)) return std::nullopt;
+    for (const auto* t : {&q, &k, &v}) {
+        if (t->dim() != 4 || t->layout() != at::kStrided || t->device() != q.device() ||
+            t->scalar_type() != q.scalar_type() || !aligned16(*t) || t->stride(3) != 1 || t->is_neg() ||
+            t->size(0) != q.size(0) || t->size(1) != q.size(1) || t->size(3) != q.size(3))
+            return std::nullopt;
+        for (int64_t size : t->sizes()) {
+            if (size <= 0 || size > std::numeric_limits<uint32_t>::max()) return std::nullopt;
+        }
+    }
+    if (v.size(2) != k.size(2)) return std::nullopt;
+    const auto b = static_cast<uint32_t>(q.size(0)), h = static_cast<uint32_t>(q.size(1));
+    const auto m = static_cast<uint32_t>(q.size(2)), n = static_cast<uint32_t>(k.size(2));
+    const auto d = static_cast<uint32_t>(q.size(3));
+    const auto strides = [](const at::Tensor& t) -> fusionrt_ops_attention_strides_v1 {
+        return {t.stride(0), t.stride(1), t.stride(2)};
+    };
+    // Store output as BLHD so ComfyUI can flatten H,D without a device copy.
+    const fusionrt_ops_attention_desc_v1 desc{
+        b, h, m, n, d, q.scalar_type() == at::kHalf ? FUSIONRT_OPS_F16 : FUSIONRT_OPS_BF16,
+        lowprec ? FUSIONRT_OPS_ATTENTION_INT8_QK : FUSIONRT_OPS_ATTENTION_NATIVE, scale,
+        strides(q), strides(k), strides(v), {q.numel() / b, d, static_cast<int64_t>(h) * d},
+    };
+    size_t bytes = 0;
+    if (fusionrt_ops_attention_workspace_bytes_v1(&desc, &bytes) != FUSIONRT_OPS_OK) return std::nullopt;
+    TORCH_CHECK(bytes <= std::numeric_limits<int64_t>::max(), "FusionRT attention workspace size overflow");
+
+    const c10::cuda::CUDAGuard guard(q.device());
+    const auto stream = at::cuda::getCurrentCUDAStream(q.device().index());
+    auto out = at::empty({b, m, h, d}, q.options()).transpose(1, 2);
+    auto workspace = bytes ? at::empty({static_cast<int64_t>(bytes)}, q.options().dtype(at::kByte)) : at::Tensor();
+    for (const auto* t : {&q, &k, &v}) record_cuda_read(*t, stream);
+    const auto status = fusionrt_ops_attention_noncausal_v1(
+        &desc, q.data_ptr(), k.data_ptr(), v.data_ptr(), out.data_ptr(),
+        bytes ? workspace.data_ptr() : nullptr, bytes, stream.stream());
+    if (status == FUSIONRT_OPS_UNSUPPORTED) return std::nullopt;
+    TORCH_CHECK(status == FUSIONRT_OPS_OK, "FusionRT non-causal attention failed (status ", status, ")");
+    return out;
+}
+#endif
+
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -453,6 +508,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "in_features"_a, "dst_format_id"_a, py::call_guard<py::gil_scoped_release>());
     m.def("dequantize_weight", &dequantize_weight, "packed_u8"_a, "format_id"_a, "out_features"_a,
           "in_features"_a, "out_dtype"_a, py::call_guard<py::gil_scoped_release>());
+#ifdef FUSIONRT_OPS_ATTENTION_CAP_NATIVE
+    m.def("attention_capabilities", &attention_capabilities, "device"_a);
+    m.def("attention_noncausal", &attention_noncausal, "q"_a, "k"_a, "v"_a, "scale"_a = 0.0f,
+          "lowprec"_a = false, py::call_guard<py::gil_scoped_release>());
+#endif
     m.def("supported_formats", &supported_formats);
     m.def("supported_format_table", &supported_formats);
     m.def("fusionrt_build_fingerprint", [] { return FUSIONRT_BUILD_FINGERPRINT; });

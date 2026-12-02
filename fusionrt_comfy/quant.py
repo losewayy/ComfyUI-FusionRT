@@ -362,6 +362,9 @@ class FusionRTOps(ops.manual_cast):
                 self, input=None, dtype=self.weight.dtype, device=input.device,
                 bias_dtype=input.dtype, offloadable=True,
             ) as (weight, bias):
+                # The native CPU fallback may resolve a VBAR weight to dense.
+                if not is_fusionrt_tensor(weight):
+                    return F.linear(input, weight.to(dtype=input.dtype), bias)
                 if not weight.params.is_transposed and _can_run_packed(input, weight):
                     return _packed_linear(input, weight, bias)
                 return _dequantized_linear(input, weight, bias)
@@ -511,8 +514,6 @@ def _bypass_injection(manager, apply):
 
 def attach_lora_bypass(model, records):
     """Clone a patcher and append packed Linear LoRAs keyed by module path."""
-    if model.is_dynamic():
-        raise ValueError("FusionRT LoRA bypass requires a non-dynamic GGUF patcher. Reload with FusionRT GGUF Loader.")
     with model.use_ejected():
         previous = model.get_attachment(_LORA_ATTACHMENT)
         stack = previous.records.copy() if previous is not None else {}

@@ -6,6 +6,7 @@ import torch
 
 import comfy.ops
 
+from .attention import attention_available, try_attention
 from .nodes import _scoped_method_injection
 
 
@@ -131,7 +132,7 @@ def probe_sol_vae_capabilities(vae) -> dict:
         not callable(getattr(vae, "clone", None))
         or getattr(patcher, "model", None) is not first_stage
         or not all(callable(getattr(patcher, method, None)) for method in (
-            "get_injections", "set_injections", "remove_injections",
+            "get_injections", "set_injections", "remove_injections", "use_ejected",
         ))
     ):
         report.update(
@@ -160,18 +161,22 @@ def _valid_qkv(query, key, value):
     )
 
 
-def _sol_injection(paths, *, has_convrot, allow_convrot_override):
+def _sol_injection(paths, *, has_convrot, allow_convrot_override, native_available):
     def wrap(_patcher, _path, attention, original):
         def forward(query, key, value):
-            if not _attention_kernels or not _valid_qkv(query, key, value):
-                return original(query, key, value)
-
             # QKV interleave, RMSNorm, RoPE and global-row attention live in the decoder.
             # This hook only sees the native window's assembled Q, K and V.
             convrot = has_convrot or _is_convrot_int8(attention.to_qkv)
             if convrot and not allow_convrot_override:
                 return original(query, key, value)
-            if not convrot and isinstance(attention.to_qkv.weight, comfy.ops.QuantizedTensor):
+            if not convrot:
+                if isinstance(attention.to_qkv.weight, comfy.ops.QuantizedTensor):
+                    return original(query, key, value)
+                if native_available:
+                    output = try_attention(query, key, value, _HEADS)
+                    if output is not None:
+                        return torch.nan_to_num(output)
+            if not _attention_kernels or not _valid_qkv(query, key, value):
                 return original(query, key, value)
 
             for candidate in tuple(_attention_kernels.values()):
@@ -204,18 +209,20 @@ def apply_sol_vae_acceleration(vae, *, allow_convrot_override: bool = False) -> 
     if not report["host_supported"] or not report["is_sol_vae"] or not report["eligible_modules"]:
         raise RuntimeError(f"Apply FusionRT Sol VAE: {report['reason']}")
 
-    if _attention_kernels and report["has_convrot_int8"] and not allow_convrot_override:
+    native = not report["has_convrot_int8"] and attention_available(vae.patcher.load_device)
+    if report["has_convrot_int8"] and not allow_convrot_override:
         report["reason"] = "ConvRot INT8 is protected. Using native Sol attention."
         _LOG.info("Apply FusionRT Sol VAE: %s", report["reason"])
         return vae, report
-    if not _attention_kernels or (
-        report["has_convrot_int8"] and not any(candidate.supports_convrot for candidate in _attention_kernels.values())
+    if not native and not any(
+        not report["has_convrot_int8"] or candidate.supports_convrot for candidate in _attention_kernels.values()
     ):
-        report["reason"] = "No compatible FusionRT Sol attention kernel is registered. Using native Sol attention."
+        report["reason"] = "No compatible FusionRT Sol attention kernel is available. Using native Sol attention."
         _LOG.info("Apply FusionRT Sol VAE: %s", report["reason"])
         return vae, report
 
-    clone = vae.clone()
+    with vae.patcher.use_ejected():
+        clone = vae.clone()
     patcher = getattr(clone, "patcher", None)
     if (
         clone is vae or patcher is None or patcher is vae.patcher
@@ -229,11 +236,10 @@ def apply_sol_vae_acceleration(vae, *, allow_convrot_override: bool = False) -> 
             report["eligible_modules"],
             has_convrot=report["has_convrot_int8"],
             allow_convrot_override=allow_convrot_override,
+            native_available=native,
         )])
-        # The clone inherited the source flag, but this injection has yet to run.
-        patcher.is_injected = False
 
-    report["reason"] += " Native attention remains the fallback for all windows without a compatible registered kernel."
+    report["reason"] += " Native attention remains the fallback for unsupported windows."
     _LOG.info("Apply FusionRT Sol VAE: %s", report["reason"])
     return clone, report
 
