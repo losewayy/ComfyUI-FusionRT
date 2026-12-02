@@ -18,7 +18,7 @@ import sys
 import tempfile
 import time
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict
 from importlib.metadata import version
 from itertools import product
@@ -53,7 +53,7 @@ def parse_args(argv):
     parser.add_argument("--fusionrt-plugin-dir", type=Path, help="load an alternate built plugin checkout in this process")
     parser.add_argument("--vram-mode", choices=("legacy", "dynamic"), default="legacy",
                         help="dynamic uses the legacy FusionRT direct loader as the AIMDO quality reference")
-    parser.add_argument("--attention-mode", choices=("auto", "default", "fusionrt", "fusionrt_lowprec"), default="auto",
+    parser.add_argument("--attention-mode", choices=("auto", "default", "fusionrt", "fusionrt_lowprec", "fusionrt_fp8_pv"), default="auto",
                         help="attention mode for FusionRT routes (default uses the host attention)")
     parser.add_argument("--resolution", type=int, default=1024)
     parser.add_argument("--steps", type=int, default=8)
@@ -187,10 +187,16 @@ def count_calls(bridge, gguf_ops):
     gguf = counted(gguf_ops.dequantize_tensor, "gguf_dequantize", gguf_format)
     attention = counted(bridge.attention_noncausal, "attention",
                         lambda *args, **kwargs: "int8_qk" if kwargs.get("lowprec") else "native")
-    with patch.object(bridge, "quantized_linear", packed), \
-         patch.object(bridge, "dequantize_weight", dequantize), \
-         patch.object(gguf_ops, "dequantize_tensor", gguf), \
-         patch.object(bridge, "attention_noncausal", attention):
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(bridge, "quantized_linear", packed))
+        stack.enter_context(patch.object(bridge, "dequantize_weight", dequantize))
+        stack.enter_context(patch.object(gguf_ops, "dequantize_tensor", gguf))
+        stack.enter_context(patch.object(bridge, "attention_noncausal", attention))
+        fp8_pv = getattr(bridge, "attention_noncausal_fp8_pv", None)
+        if fp8_pv is not None:
+            stack.enter_context(patch.object(
+                bridge, "attention_noncausal_fp8_pv", counted(fp8_pv, "attention", lambda *args, **kwargs: "int8_qk_fp8_pv"),
+            ))
         yield counts
 
 

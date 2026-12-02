@@ -87,6 +87,8 @@ class AttentionTests(ComfyTestCase):
         self.caps.return_value = self.bridge.ATTENTION_NATIVE
         self.attention.configure_attention(self.model, "fusionrt_lowprec")
         self.assertNotIn(self.key, self.options)
+        self.attention.configure_attention(self.model, "fusionrt_fp8_pv")
+        self.assertNotIn(self.key, self.options)
         check = mock.Mock(return_value=3)
         with mock.patch.object(self.bridge, "_C", SimpleNamespace(attention_capabilities=check)):
             self.assertEqual(self.probe(self.cpu), 0)
@@ -104,18 +106,21 @@ class NativeAttentionTests(ComfyTestCase):
         if not caps & self.bridge.ATTENTION_NATIVE:
             self.skipTest("FusionRT built without the optional non-causal attention C API")
         for d, dtype in ((64, torch.float16), (128, torch.bfloat16)):
-            for lowprec in (False, True):
-                if lowprec and not caps & self.bridge.ATTENTION_INT8_QK:
+            for mode, capability, tolerance in (
+                ("fusionrt", self.bridge.ATTENTION_NATIVE, 0.008),
+                ("fusionrt_lowprec", self.bridge.ATTENTION_INT8_QK, 0.03),
+                ("fusionrt_fp8_pv", self.bridge.ATTENTION_FP8_PV, 0.055),
+            ):
+                if not caps & capability:
                     continue
                 with torch.cuda.stream(torch.cuda.Stream(device=device)):
                     q = torch.randn(2, 17, 3, d, device=device, dtype=dtype).transpose(1, 2)
                     k, v = (torch.randn(2, 23, 3, d, device=device, dtype=dtype).transpose(1, 2).contiguous()
                             for _ in range(2))
                     expected = F.scaled_dot_product_attention(q, k, v, scale=0.125)
-                    mode = "fusionrt_lowprec" if lowprec else "fusionrt"
                     actual = try_attention(q, k, v, 3, mode=mode, scale=0.125, skip_output_reshape=True)
                     self.assertIsNotNone(actual)
                     rel_error = (actual.float() - expected.float()).norm() / expected.float().norm()
-                    self.assertLess(float(rel_error), 0.03 if lowprec else 0.008)
+                    self.assertLess(float(rel_error), tolerance)
                     bad_q = torch.empty((*q.shape[:-1], d + 1), device=device, dtype=dtype)[..., 1:]
                     self.assertIsNone(try_attention(bad_q, k, v, 3, mode=mode))

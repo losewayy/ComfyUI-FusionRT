@@ -31,7 +31,7 @@ _DEQUANT_DTYPES = {
 _MISSING = object()
 _ATTENTION_INPUT = (list(ATTENTION_MODES), {
     "default": "auto",
-    "tooltip": "Use FusionRT non-causal attention when supported. fusionrt_lowprec uses INT8 Q/K; default leaves other attention backends in control.",
+    "tooltip": "fusionrt_lowprec uses INT8 Q/K. fusionrt_fp8_pv adds experimental FP8 P/V on SM 120. default leaves attention to the host.",
 })
 _GGUF_STRICT_INPUT = ("BOOLEAN", {
     "default": False,

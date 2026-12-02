@@ -456,13 +456,18 @@ py::list supported_formats() {
 #ifdef FUSIONRT_OPS_ATTENTION_CAP_NATIVE
 uint32_t attention_capabilities(int device) {
     uint32_t caps = 0;
-    if (!is_cuda_device_supported(device) || fusionrt_ops_attention_capabilities_v1(device, &caps) != FUSIONRT_OPS_OK)
+    if (!is_cuda_device_supported(device)) return 0;
+#ifdef FUSIONRT_OPS_ATTENTION_CAP_INT8_QK_FP8_PV
+    if (fusionrt_ops_attention_capabilities_v2(device, &caps) != FUSIONRT_OPS_OK)
+#else
+    if (fusionrt_ops_attention_capabilities_v1(device, &caps) != FUSIONRT_OPS_OK)
+#endif
         return 0;
     return caps;
 }
 
 std::optional<at::Tensor> attention_noncausal(const at::Tensor& q, const at::Tensor& k,
-                                               const at::Tensor& v, float scale, bool lowprec) {
+                                               const at::Tensor& v, float scale, bool lowprec, bool fp8_pv) {
     if (!q.is_cuda() || q.dim() != 4 || (q.size(3) != 64 && q.size(3) != 128) ||
         (q.scalar_type() != at::kHalf && q.scalar_type() != at::kBFloat16)) return std::nullopt;
     for (const auto* t : {&q, &k, &v}) {
@@ -481,23 +486,35 @@ std::optional<at::Tensor> attention_noncausal(const at::Tensor& q, const at::Ten
     const auto strides = [](const at::Tensor& t) -> fusionrt_ops_attention_strides_v1 {
         return {t.stride(0), t.stride(1), t.stride(2)};
     };
+    auto precision = lowprec ? FUSIONRT_OPS_ATTENTION_INT8_QK : FUSIONRT_OPS_ATTENTION_NATIVE;
+    auto workspace_query = fusionrt_ops_attention_workspace_bytes_v1;
+    auto enqueue = fusionrt_ops_attention_noncausal_v1;
+#ifdef FUSIONRT_OPS_ATTENTION_CAP_INT8_QK_FP8_PV
+    if (fp8_pv) {
+        if (!(attention_capabilities(q.device().index()) & FUSIONRT_OPS_ATTENTION_CAP_INT8_QK_FP8_PV))
+            return std::nullopt;
+        precision = FUSIONRT_OPS_ATTENTION_INT8_QK_FP8_PV;
+        workspace_query = fusionrt_ops_attention_workspace_bytes_v2;
+        enqueue = fusionrt_ops_attention_noncausal_v2;
+    }
+#endif
     // Store output as BLHD so ComfyUI can flatten H,D without a device copy.
     const fusionrt_ops_attention_desc_v1 desc{
         b, h, m, n, d, q.scalar_type() == at::kHalf ? FUSIONRT_OPS_F16 : FUSIONRT_OPS_BF16,
-        lowprec ? FUSIONRT_OPS_ATTENTION_INT8_QK : FUSIONRT_OPS_ATTENTION_NATIVE, scale,
+        precision, scale,
         strides(q), strides(k), strides(v), {q.numel() / b, d, static_cast<int64_t>(h) * d},
     };
     size_t bytes = 0;
-    if (fusionrt_ops_attention_workspace_bytes_v1(&desc, &bytes) != FUSIONRT_OPS_OK) return std::nullopt;
+    if (workspace_query(&desc, &bytes) != FUSIONRT_OPS_OK) return std::nullopt;
     TORCH_CHECK(bytes <= std::numeric_limits<int64_t>::max(), "FusionRT attention workspace size overflow");
 
     const c10::cuda::CUDAGuard device_guard(q.device());
-    RECORD_USER_SCOPE("fusionrt::attention");
+    RECORD_USER_SCOPE(fp8_pv ? "fusionrt::attention_int8_qk_fp8_pv" : "fusionrt::attention");
     const auto stream = at::cuda::getCurrentCUDAStream(q.device().index());
     auto out = at::empty({b, m, h, d}, q.options()).transpose(1, 2);
     auto workspace = bytes ? at::empty({static_cast<int64_t>(bytes)}, q.options().dtype(at::kByte)) : at::Tensor();
     for (const auto* t : {&q, &k, &v}) record_cuda_read(*t, stream);
-    const auto status = fusionrt_ops_attention_noncausal_v1(
+    const auto status = enqueue(
         &desc, q.data_ptr(), k.data_ptr(), v.data_ptr(), out.data_ptr(),
         bytes ? workspace.data_ptr() : nullptr, bytes, stream.stream());
     if (status == FUSIONRT_OPS_UNSUPPORTED) return std::nullopt;
@@ -521,8 +538,17 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "in_features"_a, "out_dtype"_a, py::call_guard<py::gil_scoped_release>());
 #ifdef FUSIONRT_OPS_ATTENTION_CAP_NATIVE
     m.def("attention_capabilities", &attention_capabilities, "device"_a);
-    m.def("attention_noncausal", &attention_noncausal, "q"_a, "k"_a, "v"_a, "scale"_a = 0.0f,
-          "lowprec"_a = false, py::call_guard<py::gil_scoped_release>());
+    m.def("attention_noncausal", [](const at::Tensor& q, const at::Tensor& k, const at::Tensor& v,
+                                   float scale, bool lowprec) {
+        return attention_noncausal(q, k, v, scale, lowprec, false);
+    }, "q"_a, "k"_a, "v"_a, "scale"_a = 0.0f, "lowprec"_a = false,
+       py::call_guard<py::gil_scoped_release>());
+#ifdef FUSIONRT_OPS_ATTENTION_CAP_INT8_QK_FP8_PV
+    m.def("attention_noncausal_fp8_pv", [](const at::Tensor& q, const at::Tensor& k, const at::Tensor& v,
+                                          float scale) {
+        return attention_noncausal(q, k, v, scale, true, true);
+    }, "q"_a, "k"_a, "v"_a, "scale"_a = 0.0f, py::call_guard<py::gil_scoped_release>());
+#endif
 #endif
     m.def("supported_formats", &supported_formats);
     m.def("supported_format_table", &supported_formats);

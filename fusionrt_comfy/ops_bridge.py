@@ -343,6 +343,7 @@ def dequantize_weight(
 
 ATTENTION_NATIVE = 1 << 0
 ATTENTION_INT8_QK = 1 << 1
+ATTENTION_FP8_PV = 1 << 2
 
 
 @lru_cache(maxsize=32)
@@ -355,7 +356,10 @@ def attention_capabilities(device) -> int:
     if check is None or not callable(getattr(_C, "attention_noncausal", None)):
         return 0
     try:
-        return _attention_caps(check, _cuda_device_index(device))
+        caps = _attention_caps(check, _cuda_device_index(device))
+        if not callable(getattr(_C, "attention_noncausal_fp8_pv", None)):
+            caps &= ~ATTENTION_FP8_PV
+        return caps
     except (AssertionError, IndexError, RuntimeError, TypeError, ValueError):
         return 0
 
@@ -364,6 +368,12 @@ def attention_noncausal(q, k, v, *, scale=0.0, lowprec=False):
     """Submit BHLD attention on the current CUDA stream; None means unsupported."""
     run = getattr(_C, "attention_noncausal", None)
     return run(q, k, v, scale, lowprec) if run is not None else None
+
+
+def attention_noncausal_fp8_pv(q, k, v, *, scale=0.0):
+    """Submit experimental INT8 QK + E4M3 PV to the current CUDA stream."""
+    run = getattr(_C, "attention_noncausal_fp8_pv", None)
+    return run(q, k, v, scale) if run is not None else None
 
 
 def nvfp4_device_supported(device: torch.device | str | int | None = None) -> bool:

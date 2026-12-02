@@ -8,7 +8,8 @@ import torch
 
 from . import ops_bridge
 
-ATTENTION_MODES = ("auto", "fusionrt", "fusionrt_lowprec", "default")
+ATTENTION_MODES = ("auto", "fusionrt", "fusionrt_lowprec", "fusionrt_fp8_pv", "default")
+_LOW_PRECISION = {"fusionrt_lowprec": ops_bridge.ATTENTION_INT8_QK, "fusionrt_fp8_pv": ops_bridge.ATTENTION_FP8_PV}
 _OVERRIDE = "optimized_attention_override"
 _DTYPES = (torch.float16, torch.bfloat16)
 _SUPPORTED_KWARGS = {"transformer_options", "_inside_attn_wrapper", "scale", "enable_gqa", "low_precision_attention"}
@@ -19,7 +20,7 @@ def _capability(mode):
         raise ValueError(f"Invalid FusionRT attention mode: {mode!r}.")
     if mode == "default":
         return 0
-    return ops_bridge.ATTENTION_INT8_QK if mode == "fusionrt_lowprec" else ops_bridge.ATTENTION_NATIVE
+    return _LOW_PRECISION.get(mode, ops_bridge.ATTENTION_NATIVE)
 
 
 def attention_available(device, mode="auto"):
@@ -56,7 +57,11 @@ def try_attention(q, k, v, heads, *, mode="auto", scale=None, skip_reshape=True,
         ):
             return None
         q, k, v = (t.unflatten(-1, (heads, -1)).transpose(1, 2) for t in (q, k, v))
-    out = ops_bridge.attention_noncausal(q, k, v, scale=0.0 if scale is None else scale, lowprec=mode == "fusionrt_lowprec")
+    scale = 0.0 if scale is None else scale
+    if mode == "fusionrt_fp8_pv":
+        out = ops_bridge.attention_noncausal_fp8_pv(q, k, v, scale=scale)
+    else:
+        out = ops_bridge.attention_noncausal(q, k, v, scale=scale, lowprec=mode == "fusionrt_lowprec")
     if out is None or skip_output_reshape:
         return out
     return out.transpose(1, 2).flatten(2)
@@ -81,7 +86,7 @@ class _AttentionOverride:
         if (
             mask is not None or kwargs.get("enable_gqa") or kwargs.keys() - _SUPPORTED_KWARGS
             or attn_precision not in (None, q.dtype)
-            or (self.mode == "fusionrt_lowprec" and not kwargs.get("low_precision_attention", True))
+            or (self.mode in _LOW_PRECISION and not kwargs.get("low_precision_attention", True))
         ):
             return None
         return try_attention(
