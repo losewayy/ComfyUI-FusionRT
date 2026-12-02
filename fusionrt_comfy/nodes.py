@@ -33,6 +33,10 @@ _ATTENTION_INPUT = (list(ATTENTION_MODES), {
     "default": "auto",
     "tooltip": "Use FusionRT non-causal attention when supported. fusionrt_lowprec uses INT8 Q/K; default leaves other attention backends in control.",
 })
+_GGUF_STRICT_INPUT = ("BOOLEAN", {
+    "default": False,
+    "tooltip": "Raise an error if a packed weight needs a dense fallback during CUDA inference.",
+})
 
 
 def _register_gguf_folders():
@@ -356,10 +360,12 @@ class FusionRTGGUFLoader:
                 "dequant_dtype": (list(_DEQUANT_DTYPES), {"default": "default", "tooltip": "Precision for quantized weights that must be loaded dense."}),
                 "repack_q6_a": ("BOOLEAN", {"default": False, "tooltip": "Repack Q6_K as Q6_A when repacking is enabled. This uses more storage."}),
                 "attention_mode": _ATTENTION_INPUT,
+                "strict": _GGUF_STRICT_INPUT,
             },
         }
 
-    def load_unet(self, unet_name, repack_for_mmq=True, dequant_dtype="default", repack_q6_a=False, attention_mode="auto"):
+    def load_unet(self, unet_name, repack_for_mmq=True, dequant_dtype="default", repack_q6_a=False,
+                  attention_mode="auto", strict=False):
         from .loader import load_gguf_diffusion_model
 
         model, report = load_gguf_diffusion_model(
@@ -368,6 +374,7 @@ class FusionRTGGUFLoader:
             allow_q6_a=repack_q6_a,
             dequant_dtype=_DEQUANT_DTYPES[dequant_dtype],
             attention_mode=attention_mode,
+            strict=strict,
         )
         _log_load_report("FusionRT GGUF Loader", report)
         return (model,)
@@ -390,10 +397,11 @@ class FusionRTGGUFCLIPLoader:
                 "repack_for_mmq": ("BOOLEAN", {"default": True, "tooltip": "Rearrange eligible encoder weights for the packed CUDA kernel."}),
                 "projector_name": (["", *gguf_files], {"default": "", "tooltip": "Choose the matching vision GGUF if its weights are separate."}),
                 "connector_name": (["", *gguf_files], {"default": "", "tooltip": "Choose the matching P-H3 Image connector GGUF if its weights are separate."}),
+                "strict": _GGUF_STRICT_INPUT,
             },
         }
 
-    def load_clip(self, clip_name, family, repack_for_mmq=True, projector_name="", connector_name=""):
+    def load_clip(self, clip_name, family, repack_for_mmq=True, projector_name="", connector_name="", strict=False):
         from .loader import load_gguf_text_encoder
 
         clip, report = load_gguf_text_encoder(
@@ -401,6 +409,7 @@ class FusionRTGGUFCLIPLoader:
             family,
             repack=repack_for_mmq,
             embedding_directory=folder_paths.get_folder_paths("embeddings"),
+            strict=strict,
         )
         _log_load_report("FusionRT GGUF CLIP Loader", report)
         return (clip,)

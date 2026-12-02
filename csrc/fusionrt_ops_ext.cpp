@@ -30,6 +30,13 @@ namespace {
 namespace py = pybind11;
 using fusionrt::DType;
 
+constexpr bool cubin_is_compatible(int target, int device) {
+    return target / 10 == device / 10 && target <= device;
+}
+static_assert(cubin_is_compatible(86, 89));
+static_assert(!cubin_is_compatible(89, 86));
+static_assert(!cubin_is_compatible(86, 90));
+
 std::string cuda_device_unsupported_reason(int device) {
     if (device < 0) return "Invalid CUDA device index";
     int count = 0;
@@ -44,7 +51,7 @@ std::string cuda_device_unsupported_reason(int device) {
 
     const std::initializer_list<int> cubins = FUSIONRT_CUDA_REAL_SMS;
     const std::initializer_list<int> ptx = FUSIONRT_CUDA_PTX_SMS;
-    if (std::find(cubins.begin(), cubins.end(), sm) == cubins.end() &&
+    if (std::none_of(cubins.begin(), cubins.end(), [sm](int target) { return cubin_is_compatible(target, sm); }) &&
         std::none_of(ptx.begin(), ptx.end(), [sm](int target) { return target <= sm; })) {
         return "FusionRT extension contains no CUDA image for sm_" + std::to_string(sm) +
                ". Rebuild with FUSIONRT_CUDA_ARCHITECTURES covering this device.";
@@ -503,6 +510,7 @@ std::optional<at::Tensor> attention_noncausal(const at::Tensor& q, const at::Ten
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     using namespace pybind11::literals;
+    m.attr("fusionrt_bridge_abi_version") = 1;
     m.def("quantized_linear", &quantized_linear, "x"_a, "packed_weight"_a, "bias"_a,
           "out_features"_a, "format_id"_a, py::call_guard<py::gil_scoped_release>());
     m.def("repacked_format", &repacked_format, "src_format_id"_a, "out_features"_a, "in_features"_a,

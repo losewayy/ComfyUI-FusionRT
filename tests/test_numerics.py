@@ -185,12 +185,32 @@ class BridgeTests(unittest.TestCase):
         for target in REPACKS.values():
             self.assertIn(target, native)
 
-    def _bridge_with_extension(self, extension):
+    def _bridge_with_extension(self, extension, *, current_build=True):
+        if current_build:
+            extension.fusionrt_bridge_abi_version = self.bridge._NATIVE_BRIDGE_ABI_VERSION
+            extension.fusionrt_build_manifest = lambda: json.dumps({
+                "schema_version": "fusionrt.comfy_build.v1", **self.bridge._runtime_identity(),
+            })
         spec = importlib.util.spec_from_file_location("fusionrt_comfy._test_bridge", self.bridge.__file__)
         bridge = importlib.util.module_from_spec(spec)
         with patch("importlib.import_module", return_value=extension):
             spec.loader.exec_module(bridge)
         return bridge
+
+    def test_stale_extension_is_rejected_before_advertising_native_features(self):
+        for extension in (SimpleNamespace(), SimpleNamespace(fusionrt_bridge_abi_version=0)):
+            with self.subTest(extension=extension):
+                bridge = self._bridge_with_extension(extension, current_build=False)
+                self.assertFalse(bridge.is_available())
+                self.assertRegex(bridge.load_error(), "extension ABI.*incompatible")
+                self.assertEqual(bridge.FORMAT_IDS, {})
+                self.assertEqual(bridge.row_bytes_for("Q6_K", 256), 210)
+
+    def test_abi_marked_extension_without_manifest_is_rejected(self):
+        extension = SimpleNamespace(fusionrt_bridge_abi_version=self.bridge._NATIVE_BRIDGE_ABI_VERSION)
+        bridge = self._bridge_with_extension(extension, current_build=False)
+        self.assertFalse(bridge.is_available())
+        self.assertIn("no build manifest. Rebuild", bridge.load_error())
 
     def test_extension_without_format_export_keeps_gguf_geometry(self):
         bridge = self._bridge_with_extension(SimpleNamespace())
@@ -502,6 +522,40 @@ class CudaNumericsTests(unittest.TestCase):
                     finally:
                         branch.eject_model()
 
+    @torch.inference_mode()
+    def test_native_nvfp4_dynamic_scale_matches_host_corner_cases(self):
+        if not self.bridge.nvfp4_device_supported(self.device):
+            self.skipTest("Native NVFP4 requires sm_120+ and FP4-capable cuBLASLt")
+        from comfy.model_patcher import ModelPatcher
+        from fusionrt_comfy.nodes import FusionRTApplyOps
+
+        for dtype in (torch.float16, torch.bfloat16):
+            weight = torch.ones((16, 32), device=self.device, dtype=dtype)
+            weight[1::2].neg_()
+            layer = native_nvfp4_linear(weight)
+            inputs = {}
+            for name, value in (("nan", float("nan")), ("inf", float("inf")), ("negative_inf", -float("inf")),
+                                ("zero", 0.0), ("tiny", 2.0**-20)):
+                x = torch.zeros((16, 32), device=self.device, dtype=dtype)
+                x[0, 0] = value
+                inputs[name] = x
+            expected = {name: layer(x) for name, x in inputs.items()}
+            patcher = ModelPatcher(layer, self.device, torch.device("cpu"))
+            (branch,) = FusionRTApplyOps().apply_ops(patcher, strict=True, nvfp4=True)
+            branch.inject_model()
+            try:
+                for name, x in inputs.items():
+                    with self.subTest(dtype=dtype, input=name):
+                        with patch.object(self.bridge, "nvfp4_linear", wraps=self.bridge.nvfp4_linear) as native:
+                            actual = layer(x)
+                        native.assert_called_once()
+                        self.assertTrue(native.call_args.kwargs["round_dynamic_scale"])
+                        torch.testing.assert_close(actual, expected[name], rtol=0, atol=0, equal_nan=True)
+                        inf = expected[name].isinf()
+                        self.assertTrue(torch.equal(actual[inf].signbit(), expected[name][inf].signbit()))
+            finally:
+                branch.eject_model()
+
     def test_nvfp4_tiled_activation_uses_whole_input_scale(self):
         bridge = self.bridge
         if not bridge.nvfp4_device_supported(self.device):
@@ -513,7 +567,10 @@ class CudaNumericsTests(unittest.TestCase):
                 x[-20:] *= 7
                 packed, scales = bridge.nvfp4_quantize_2d(weight, 0.03125)
                 rounded_scale = float(x.abs().amax() / 2688)
-                expected = bridge.nvfp4_linear(x, packed, scales, 0.03125, x_global_scale=rounded_scale)
+                expected = torch.cat([
+                    bridge.nvfp4_linear(chunk, packed, scales, 0.03125, x_global_scale=rounded_scale)
+                    for chunk in x.split(4096)
+                ])
                 actual = bridge.nvfp4_linear(x, packed, scales, 0.03125, round_dynamic_scale=True)
                 torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 

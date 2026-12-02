@@ -520,7 +520,7 @@ def _decode_dense(raw, info, dtype):
     return dense.view(info.shape)
 
 
-def _materialize(reader, entries, family, dtype, report, repack, allow_q6_a, text_encoder=False):
+def _materialize(reader, entries, family, dtype, report, repack, allow_q6_a, text_encoder=False, *, strict=False):
     state = {}
     for key, info in entries.items():
         try:
@@ -537,7 +537,7 @@ def _materialize(reader, entries, family, dtype, report, repack, allow_q6_a, tex
                 target = repacked_format(info.format_name, n, k, allow_q6_a) if repack else info.format_name
                 if target != info.format_name:
                     raw, target = repack_weight_cpu(raw, info.format_name, n, k, dst_format=target, allow_q6_a=allow_q6_a)
-                state[key] = make_packed_tensor(raw, info.shape, dtype, target)
+                state[key] = make_packed_tensor(raw, info.shape, dtype, target, strict=strict)
                 report.eligible += 1
                 report._record("repacked" if target != info.format_name else "raw_packed", target)
             else:
@@ -692,10 +692,10 @@ def _text_aux_hint(keys):
     return hint
 
 
-def _reload_diffusion(path, repack, allow_q6_a, dtype, attention_mode, *, disable_dynamic=False):
+def _reload_diffusion(path, repack, allow_q6_a, dtype, attention_mode, strict, *, disable_dynamic=False):
     return load_gguf_diffusion_model(
         path, repack=repack, allow_q6_a=allow_q6_a, dequant_dtype=dtype, attention_mode=attention_mode,
-        disable_dynamic=disable_dynamic,
+        strict=strict, disable_dynamic=disable_dynamic,
     )[0]
 
 
@@ -706,6 +706,7 @@ def load_gguf_diffusion_model(
     allow_q6_a: bool = False,
     dequant_dtype: torch.dtype | None = None,
     attention_mode: str = "auto",
+    strict: bool = False,
     disable_dynamic: bool = False,
 ) -> tuple[ModelPatcher, LoadReport]:
     report = LoadReport()
@@ -737,7 +738,7 @@ def load_gguf_diffusion_model(
         if not detected or detected.get("image_model") != _DETECTOR_FAMILY[family]:
             raise ValueError(f"ComfyUI could not identify a canonical {family} diffusion checkpoint.")
         _require_device_for_packed(load_device, entries.items(), family)
-        state = _materialize(reader, entries, family, dtype, report, repack, allow_q6_a)
+        state = _materialize(reader, entries, family, dtype, report, repack, allow_q6_a, strict=strict)
 
     native = sd.load_diffusion_model_state_dict(
         state, model_options={"custom_operations": _GGUFLoadOps, "load_device": load_device},
@@ -747,7 +748,9 @@ def load_gguf_diffusion_model(
         raise ValueError(f"ComfyUI could not load the detected {family} diffusion model.")
     _validate_loaded_linears(native.model.diffusion_model, report)
     _validate_required_keys(native.model.diffusion_model, entries)
-    patcher = _adopt_native_patcher(native, _reload_diffusion, (path, repack, allow_q6_a, dequant_dtype, attention_mode))
+    patcher = _adopt_native_patcher(
+        native, _reload_diffusion, (path, repack, allow_q6_a, dequant_dtype, attention_mode, strict),
+    )
     configure_attention(patcher, attention_mode)
     return patcher, report
 
@@ -919,10 +922,10 @@ def _text_host_keys(state, expected_te, merged_qkv):
     return utils.state_dict_prefix_replace(state, {"visual.": "model.visual."})
 
 
-def _reload_text(paths, family, repack, allow_q6_a, embedding_directory, *, disable_dynamic=False):
+def _reload_text(paths, family, repack, allow_q6_a, embedding_directory, strict, *, disable_dynamic=False):
     clip, _ = load_gguf_text_encoder(
         list(paths), family, repack=repack, allow_q6_a=allow_q6_a, embedding_directory=embedding_directory,
-        disable_dynamic=disable_dynamic,
+        strict=strict, disable_dynamic=disable_dynamic,
     )
     return clip.patcher
 
@@ -934,6 +937,7 @@ def load_gguf_text_encoder(
     repack: bool = True,
     allow_q6_a: bool = False,
     embedding_directory: str | None = None,
+    strict: bool = False,
     disable_dynamic: bool = False,
 ) -> tuple[Any, LoadReport]:
     if not paths:
@@ -957,6 +961,7 @@ def load_gguf_text_encoder(
             reader_entries = {key: info for key, (owner, info) in entries.items() if owner is reader}
             state.update(_materialize(
                 reader, reader_entries, family, torch.float16, report, repack, allow_q6_a, text_encoder=True,
+                strict=strict,
             ))
 
     state = _text_host_keys(state, expected_te, merged_qkv)
@@ -973,7 +978,7 @@ def load_gguf_text_encoder(
     transformer = getattr(clip.cond_stage_model, clip.cond_stage_model.clip).transformer
     _validate_required_keys(transformer, entries, optional=("model.lm_head.weight",))
     clip.patcher = _adopt_native_patcher(
-        clip.patcher, _reload_text, (tuple(paths), family, repack, allow_q6_a, embedding_directory),
+        clip.patcher, _reload_text, (tuple(paths), family, repack, allow_q6_a, embedding_directory, strict),
     )
     return clip, report
 

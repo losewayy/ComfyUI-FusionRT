@@ -17,6 +17,7 @@
 - **原生 GGUF 加载器（`FusionRT GGUF Loader`）**：复用 ComfyUI 原生 `QuantizedTensor`，让支持的 DiT 线性层权重在 CUDA 上保持紧致打包存储，支持 CPU 锁页内存与 LowVRAM 卸载（覆盖 `Q4_K`/`Q4_KA`、`Q5_K`/`Q5_KA`、`Q6_K`/`Q6_A`、`Q8_0`/`Q8_A`、`Q4_0`/`Q4_A`、`Q4_1`、`Q3_K`、`Q2_K`、`Q8_K`、`MXFP4`、`IQ*`、`TQ*`、`PQ2_0`、`PTQ1_0`、`NVFP4`、`NVFP4_SCALED`、`F8_E4M3`、`F8_E5M2`）。
 - **原生显存管理**：FusionRT 的扩散模型和 CLIP GGUF 加载器沿用 ComfyUI 当前的显存模式。启用动态显存时，打包权重使用 AIMDO 异步卸载；设置 `--disable-dynamic-vram` 时，使用旧版显存管理。两种模式下，`FusionRT LoRA Bypass` 都能在不解包底座权重的情况下叠加 LoRA 更新。
 - **工作流适配节点**：`Apply FusionRT Ops` 加速符合条件的 `ComfyUI-GGUF` 线性层，不绕过 ComfyUI 管理的权重。需要原生打包权重卸载时，使用 `FusionRT GGUF Loader`。
+- **GGUF 运行时回退**。两个 FusionRT GGUF 加载器默认允许 CUDA 推理回退到稠密计算，并记录原因。启用 `strict` 可拒绝已打包权重的稠密回退。两种模式均支持 CPU 执行和在加载时直接存为稠密的权重。
 - **可选注意力加速**：两个 MODEL 节点均提供 `attention_mode`。`auto` 在支持时使用 FusionRT 原精度非因果注意力，并保留已有后端设置；`fusionrt` 优先使用 FusionRT，`fusionrt_lowprec` 使用 INT8 Q/K，`default` 由 ComfyUI 或其他节点选择后端。`Apply FusionRT Sol VAE` 对支持的非量化解码窗口使用同一原精度内核，ConvRot INT8 继续使用原有后端。FusionRT 版本或输入不受支持时，回退到原有实现，不复制 Q/K/V。
 - **原生 `NVFP4`（`sm_120+`）**。在 `Apply FusionRT Ops` 中启用 `nvfp4` 后，兼容的无偏置 BF16/FP16 线性层会调用 `ops_bridge.nvfp4_*` 的 cuBLASLt FP4 算子。动态激活缩放在 GPU 上按输入数据类型舍入。FP4 量化临界值的舍入仍可能与 `comfy-kitchen` 不同。
 - **实测对照基线**：已在 `MiniMax-H3` `fl2va_pruned-Q4_K` + 8 步 Turbo LoRA + Sol VAE INT8（`1344x768`、73 帧 @ 24 fps、Euler Simple，RTX 5070 Ti Laptop 12 GB：`fusionrt_lowprec` INT8 Q/K 注意力 8 步采样 `248.55 s` / 峰值显存 `7.85 GB`，对照 `ComfyUI-GGUF` `301.49 s` / `8.07 GB`，采样提速 `1.21x`）、`Qwen-Image-2.1` `Q6_K`（1024x1024、Euler Simple 8 步、CFG 4）以及 `FLUX.2-klein-4b-nvfp4` 单步/层投影上对照 `ComfyUI-GGUF` 与 `comfy-kitchen` 完成数值与端到端验证。
@@ -33,6 +34,8 @@ python setup.py build_ext --inplace
 ```
 
 `FUSIONRT_CUDA_ARCHITECTURES` 默认为 `native`。构建按源码目录、CUDA 工具包、编译器、PyTorch ABI 和目标架构划分 CMake 缓存。变更这些设置后重新编译并重启 ComfyUI。用 `ops_bridge.fusionrt_build_manifest()` 查看已加载扩展的构建信息。
+
+更新插件后，若 ComfyUI 提示扩展 ABI 不兼容或缺少构建清单，重新编译扩展。此时仍可读取 GGUF 文件头，原生算子不可用。
 
 ## 测试
 

@@ -162,7 +162,7 @@ class PackedWrapperTests(ComfyTestCase):
     def test_functional_linear_and_non_linear_addmm_keep_dense_fallback(self):
         raw = numerics.make_raw_weight("Q6_K", 3, 256)
         dense = numerics.gguf_weight_fp32(raw, "Q6_K")
-        weight = self.quant.make_packed_tensor(raw, dense.shape, torch.float32, "Q6_K")
+        weight = self.quant.make_packed_tensor(raw, dense.shape, torch.float32, "Q6_K", strict=True)
         x = torch.randn(3, 2, 256).transpose(0, 1)
         bias = torch.randn(3)
         with (
@@ -212,6 +212,29 @@ class PackedWrapperTests(ComfyTestCase):
         supported.assert_called_with(x.device)
         self.assert_packed(model, raw, self.cpu)
 
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required for the runtime fallback policy")
+    def test_runtime_cuda_dense_fallback_reports_or_raises(self):
+        device = torch.device("cuda", torch.cuda.current_device())
+        if not self.bridge.is_cuda_device_supported(device):
+            self.skipTest(self.bridge.cuda_device_unsupported_reason(device))
+        raw = numerics.make_raw_weight("Q6_K", 3, 256)
+        dense = numerics.gguf_weight_fp32(raw, "Q6_K").to(device)
+        x = torch.randn((2, 256), device=device)
+        bias = torch.randn((3,), device=device)
+        packed = self.quant.make_packed_tensor(raw.to(device), dense.shape, torch.float32, "Q6_K", strict=True)
+        with mock.patch.object(self.bridge, "dequantize_weight", side_effect=AssertionError("dense decode")):
+            with self.assertRaisesRegex(RuntimeError, "strict.*dense CUDA weight"):
+                packed.t().dequantize()
+            with self.assertRaisesRegex(RuntimeError, "strict.*addmm"):
+                torch.addmm(bias, x, packed.t(), alpha=2)
+            with self.assertRaisesRegex(RuntimeError, "strict.*transposed"):
+                self.quant._dequantized_linear(x[:, :3], packed.t(), None)
+        allowed = self.quant.make_packed_tensor(raw.to(device), dense.shape, torch.float32, "Q6_K")
+        with mock.patch.object(self.bridge, "report_host_fallback") as fallback:
+            torch.testing.assert_close(torch.addmm(bias, x, allowed.t(), alpha=2),
+                                       torch.addmm(bias, x, dense.t(), alpha=2))
+        fallback.assert_called_once_with("Direct GGUF dense fallback", "aten.addmm.default cannot use the packed kernel")
+
     def test_lora_sliced_delta_is_bounded_and_preserves_other_columns(self):
         a = torch.randn((2, 4))
         b = torch.randn((3, 2))
@@ -219,14 +242,37 @@ class PackedWrapperTests(ComfyTestCase):
         record = self.quant.LoRABypassRecord(a, b, 0.5, slice_start=1, slice_len=3)
         for output in (torch.randn((2, 5, 6)), torch.randn((5, 2, 6)).transpose(0, 1)):
             expected = output.clone()
-            expected[..., 1:4] += F.linear(F.linear(x, a) * 0.5, b)
+            expected[..., 1:4] += (x @ a.T * 0.5) @ b.T
             with (
                 mock.patch.object(self.quant, "_LORA_DELTA_TILE_BYTES", 24),
                 mock.patch.object(self.quant.F, "linear", wraps=F.linear) as linear,
             ):
                 self.assertIs(record.apply(x, output), output)
-            self.assertTrue(all(call.args[0].shape[0] <= 2 for call in linear.call_args_list[1:]))
+            rows = [call.args[0].shape[0] for call in linear.call_args_list[1:]]
+            self.assertEqual(sum(rows), 10)
+            self.assertLessEqual(max(rows), 2)
             torch.testing.assert_close(output, expected)
+
+    def test_lora_sliced_delta_preserves_leaf_and_gradients(self):
+        a = torch.randn((2, 4), dtype=torch.float64, requires_grad=True)
+        b = torch.randn((3, 2), dtype=torch.float64, requires_grad=True)
+        x = torch.randn((2, 5, 4), dtype=torch.float64, requires_grad=True)
+        output = torch.randn((5, 2, 6), dtype=torch.float64).transpose(0, 1).requires_grad_()
+        initial = output.detach().clone()
+        record = self.quant.LoRABypassRecord(a, b, -0.375, slice_start=1, slice_len=3)
+        with torch.enable_grad(), mock.patch.object(self.quant, "_LORA_DELTA_TILE_BYTES", 48):
+            actual = record.apply(x, output)
+            independent_delta = (x @ a.T * -0.375) @ b.T
+            expected = torch.cat((output[..., :1], output[..., 1:4] + independent_delta, output[..., 4:]), dim=-1)
+            inputs = (a, b, x, output)
+            actual_grads = torch.autograd.grad(actual.square().sum(), inputs)
+            expected_grads = torch.autograd.grad(expected.square().sum(), inputs)
+        self.assertTrue(output.is_leaf)
+        self.assertNotEqual(actual.data_ptr(), output.data_ptr())
+        torch.testing.assert_close(output, initial, rtol=0, atol=0)
+        torch.testing.assert_close(actual, expected)
+        for actual_grad, expected_grad in zip(actual_grads, expected_grads):
+            torch.testing.assert_close(actual_grad, expected_grad)
 
 
 class Nvfp4CacheTests(ComfyTestCase):

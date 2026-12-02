@@ -58,6 +58,7 @@ class FusionRTGGUFParams:
     storage_format: str
     row_bytes: int
     is_transposed: bool = False
+    strict: bool = False
 
     @property
     def weight_shape(self) -> tuple[int, int]:
@@ -81,6 +82,25 @@ class FusionRTGGUFParams:
             raise ValueError("Incompatible FusionRT packed weight copy.")
 
 
+def _guard_dense_fallback(device, params, reason):
+    if device.type != "cuda":
+        return
+    if params.strict:
+        raise RuntimeError(
+            f"FusionRT GGUF Loader (strict): {reason}. Disable strict on the loader to allow this dense CUDA fallback."
+        )
+    ops_bridge.report_host_fallback("Direct GGUF dense fallback", reason)
+
+
+def _decode_packed_weight(qdata, params, decode_dtype, device, *, dtype=None):
+    out_features, in_features = params.weight_shape
+    source = qdata if qdata.device.type in ("cuda", "cpu") else qdata.cpu()
+    matrix = ops_bridge.dequantize_weight(source, params.storage_format, out_features, in_features, decode_dtype)
+    # Transfer one matrix before creating any zero-stride batch views.
+    matrix = matrix.to(device=device, dtype=dtype or decode_dtype)
+    return matrix.t().expand(params.orig_shape) if params.is_transposed else matrix
+
+
 class FusionRTGGUFLayout(QuantizedLayout):
     Params = FusionRTGGUFParams
 
@@ -90,12 +110,8 @@ class FusionRTGGUFLayout(QuantizedLayout):
 
     @classmethod
     def dequantize(cls, qdata, params):
-        out_features, in_features = params.weight_shape
-        source = qdata if qdata.device.type in ("cuda", "cpu") else qdata.cpu()
-        matrix = ops_bridge.dequantize_weight(
-            source, params.storage_format, out_features, in_features, params.orig_dtype
-        ).to(device=qdata.device)
-        return matrix.t().expand(params.orig_shape) if params.is_transposed else matrix
+        _guard_dense_fallback(qdata.device, params, "an operation requested a dense CUDA weight")
+        return _decode_packed_weight(qdata, params, params.orig_dtype, qdata.device)
 
     @classmethod
     def get_plain_tensors(cls, qtensor):
@@ -118,6 +134,8 @@ def make_packed_tensor(
     orig_shape: tuple[int, int],
     orig_dtype: torch.dtype,
     storage_format: str,
+    *,
+    strict: bool = False,
 ) -> QuantizedTensor:
     out_features, in_features = orig_shape
     if min(out_features, in_features) <= 0 or not orig_dtype.is_floating_point:
@@ -130,7 +148,7 @@ def make_packed_tensor(
         or not qdata_u8.is_contiguous()
     ):
         raise ValueError(f"{storage_format} requires contiguous uint8 storage of shape {(out_features, row_bytes)}.")
-    params = FusionRTGGUFParams(tuple(orig_shape), orig_dtype, storage_format, row_bytes)
+    params = FusionRTGGUFParams(tuple(orig_shape), orig_dtype, storage_format, row_bytes, strict=strict)
     return QuantizedTensor(qdata_u8, _LAYOUT_NAME, params)
 
 
@@ -170,16 +188,12 @@ def _packed_linear(input, weight, bias):
 def _dequantized_linear(input, weight, bias):
     _require_packed_cuda_device(input.device)
     params = weight.params
-    if params.is_transposed:
-        return F.linear(input, weight.dequantize().to(device=input.device, dtype=input.dtype), bias)
-    out_features, in_features = params.orig_shape
-    qdata = weight._qdata
-    if qdata.device.type not in ("cuda", "cpu"):
-        qdata = qdata.cpu()
-    dense = ops_bridge.dequantize_weight(
-        qdata, params.storage_format, out_features, in_features, input.dtype
-    )
-    return F.linear(input, dense.to(device=input.device), bias)
+    reason = ("Linear received a transposed packed weight" if params.is_transposed
+              else "Linear input dtype, layout or geometry cannot use the packed kernel")
+    _guard_dense_fallback(input.device, params, reason)
+    decode_dtype = params.orig_dtype if params.is_transposed else input.dtype
+    dense = _decode_packed_weight(weight._qdata, params, decode_dtype, input.device, dtype=input.dtype)
+    return F.linear(input, dense, bias)
 
 
 def _require_packed_cuda_device(device):
@@ -247,7 +261,16 @@ def _layout_view(weight, args, kwargs):
 
 
 def _dense_op(op, args, kwargs):
-    return op(*(arg.dequantize() if isinstance(arg, QuantizedTensor) else arg for arg in args), **kwargs)
+    cuda_device = next((arg.device for arg in args if isinstance(arg, torch.Tensor) and arg.is_cuda), None)
+    dense_args = []
+    for arg in args:
+        if is_fusionrt_tensor(arg):
+            _guard_dense_fallback(cuda_device or arg.device, arg.params, f"{op} cannot use the packed kernel")
+            arg = _decode_packed_weight(arg._qdata, arg.params, arg.params.orig_dtype, arg.device)
+        elif isinstance(arg, QuantizedTensor):
+            arg = arg.dequantize()
+        dense_args.append(arg)
+    return op(*dense_args, **kwargs)
 
 
 def _can_run_matmul(input, weight, ndim):
@@ -367,6 +390,7 @@ class FusionRTOps(ops.manual_cast):
                 return super().forward_comfy_cast_weights(input)
             if self.weight_function:
                 raise RuntimeError("Packed FusionRT weights require the FusionRT LoRA Bypass node for LoRA patches.")
+            params = self.weight.params
             _require_packed_cuda_device(input.device)
             with ops.CastBiasWeightContext(
                 self, input=None, dtype=self.weight.dtype, device=input.device,
@@ -374,6 +398,7 @@ class FusionRTOps(ops.manual_cast):
             ) as (weight, bias):
                 # The native CPU fallback may resolve a VBAR weight to dense.
                 if not is_fusionrt_tensor(weight):
+                    _guard_dense_fallback(input.device, params, "the host supplied a dense Linear weight")
                     return F.linear(input, weight.to(dtype=input.dtype), bias)
                 if not weight.params.is_transposed and _can_run_packed(input, weight):
                     return _packed_linear(input, weight, bias)
@@ -433,13 +458,17 @@ class LoRABypassRecord:
             hidden = hidden.to(dtype=output.dtype)
         if b.dtype != output.dtype:
             b = b.to(dtype=output.dtype)
-        target = output if self.slice_start is None else output[..., self.slice_start:self.slice_start + self.slice_len]
         can_inplace = not (torch.is_grad_enabled() and (output.requires_grad or hidden.requires_grad or b.requires_grad))
+        if self.slice_start is not None and not can_inplace:
+            # The caller's output can be a leaf. A clone keeps its gradient
+            # connection while allowing each update to use a bounded delta.
+            output = output.clone()
+        target = output if self.slice_start is None else output[..., self.slice_start:self.slice_start + self.slice_len]
         if can_inplace and target.is_contiguous() and target.ndim >= 2:
             target.view(-1, target.shape[-1]).addmm_(hidden.reshape(-1, hidden.shape[-1]), b.t(), beta=1.0, alpha=scale)
             return output
         hidden = hidden * scale
-        if can_inplace and self.slice_start is not None and target.ndim >= 2:
+        if self.slice_start is not None and target.ndim >= 2:
             rows = max(1, _LORA_DELTA_TILE_BYTES // (target.shape[-1] * target.element_size()))
             if output.is_contiguous():
                 start = self.slice_start

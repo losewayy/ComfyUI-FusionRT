@@ -21,6 +21,7 @@ from collections import Counter
 from contextlib import contextmanager
 from dataclasses import asdict
 from importlib.metadata import version
+from itertools import product
 from pathlib import Path
 from unittest.mock import patch
 
@@ -361,25 +362,32 @@ def smoke_lora(model, node, args, conditioning, noise, bridge, gguf_ops, quant):
                         f"{path}.alpha": torch.tensor(alpha)})
         targets[module.out_features] = (path, a, b)
 
-    checks = {path: {"calls": 0, "max_abs_error": 0.0, "max_abs_update": 0.0} for path, _, _ in targets.values()}
+    checks = {path: {"calls": 0, "tiles": 0, "max_abs_error": 0.0, "max_abs_update": 0.0}
+              for path, _, _ in targets.values()}
     apply = quant.LoRABypassRecord.apply
 
     def verify(record, x, base):
         path, a, b = targets[base.shape[-1]]
-        # Sample rows before the optimized adapter mutates the base tensor.
-        probe = (0,) * (base.ndim - 2) + (slice(32),)
-        original = base[probe].clone()
-        delta = (x[probe] @ a.to(x).T) @ b.to(x).T
-        update = (delta * (strength * alpha / rank)).to(base.dtype)
-        expected = original + update
+        # Keep the pre-update values on the CPU. Only one verification tile
+        # needs GPU scratch while checking the in-place path.
+        before = base.detach().to("cpu", copy=True)
         actual = apply(record, x, base)
-        observed = actual[probe]
+        a, b = a.to(x), b.to(x)
+        scale = strength * alpha / rank
         eps = torch.finfo(base.dtype).eps
-        torch.testing.assert_close(observed, expected, rtol=2 * eps, atol=2 * eps * update.abs().max().item())
         check = checks[path]
         check["calls"] += 1
-        check["max_abs_error"] = max(check["max_abs_error"], (observed - expected).abs().max().item())
-        check["max_abs_update"] = max(check["max_abs_update"], (observed - original).abs().max().item())
+        for index in product(*(range(extent) for extent in base.shape[:-2])):
+            for offset in range(0, base.shape[-2], 128):
+                probe = (*index, slice(offset, offset + 128))
+                original = before[probe].to(base.device)
+                update = (((x[probe] @ a.T) @ b.T) * scale).to(base.dtype)
+                expected = original + update
+                observed = actual[probe]
+                torch.testing.assert_close(observed, expected, rtol=2 * eps, atol=2 * eps * update.abs().max().item())
+                check["tiles"] += 1
+                check["max_abs_error"] = max(check["max_abs_error"], (observed - expected).abs().max().item())
+                check["max_abs_update"] = max(check["max_abs_update"], (observed - original).abs().max().item())
         return actual
 
     plain, plain_metrics = sample(model, args, conditioning, noise, bridge, gguf_ops, 1)
@@ -397,7 +405,7 @@ def smoke_lora(model, node, args, conditioning, noise, bridge, gguf_ops, quant):
 
     torch.testing.assert_close(changed, repeat, rtol=0, atol=0)
     shift = relative_l2(changed, plain)
-    if not shift or not all(check["max_abs_update"] > 0 for check in checks.values()):
+    if not shift or not all(check["tiles"] > 0 and check["max_abs_update"] > 0 for check in checks.values()):
         raise RuntimeError("The synthetic LoRA did not change the output at every target")
     for metrics in (plain_metrics, patched_metrics, repeat_metrics):
         if metrics["fallback_dequantize_calls"] or not metrics["calls"]["packed_linear"]["Q6_K"]:

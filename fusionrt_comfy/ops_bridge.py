@@ -15,6 +15,7 @@ import torch
 from ._build_fingerprint import fusionrt_source_dir, source_fingerprint
 
 _LOG = logging.getLogger(__name__)
+_NATIVE_BRIDGE_ABI_VERSION = 1
 
 
 @lru_cache(maxsize=32)
@@ -116,24 +117,30 @@ def _native_format_table(extension, fallback):
     return {}
 
 
+def _runtime_identity():
+    return {
+        "python_abi": sysconfig.get_config_var("SOABI") or sys.implementation.cache_tag,
+        "torch": str(torch.__version__),
+        "torch_cuda": torch.version.cuda,
+        "cxx11_abi": None if os.name == "nt" else int(torch.compiled_with_cxx11_abi()),
+    }
+
+
 def _runtime_build_error(extension):
+    abi = getattr(extension, "fusionrt_bridge_abi_version", None)
+    if type(abi) is not int or abi != _NATIVE_BRIDGE_ABI_VERSION:
+        return f"FusionRT extension ABI {abi!r} is incompatible with bridge ABI {_NATIVE_BRIDGE_ABI_VERSION}."
     load_manifest = getattr(extension, "fusionrt_build_manifest", None)
-    if load_manifest is None:
-        return None
+    if not callable(load_manifest):
+        return "FusionRT extension has no build manifest. Rebuild the extension."
     try:
         manifest = json.loads(load_manifest())
     except (TypeError, ValueError):
         return "FusionRT extension has an invalid build manifest."
     if not isinstance(manifest, dict) or manifest.get("schema_version") != "fusionrt.comfy_build.v1":
         return "FusionRT extension has an unsupported build manifest."
-    runtime = {
-        "python_abi": sysconfig.get_config_var("SOABI") or sys.implementation.cache_tag,
-        "torch": str(torch.__version__),
-        "torch_cuda": torch.version.cuda,
-        "cxx11_abi": None if os.name == "nt" else int(torch.compiled_with_cxx11_abi()),
-    }
     mismatch = [f"{key} (built {manifest.get(key)!r}, running {value!r})"
-                for key, value in runtime.items() if manifest.get(key) != value]
+                for key, value in _runtime_identity().items() if key not in manifest or manifest[key] != value]
     return f"FusionRT extension has an incompatible runtime: {', '.join(mismatch)}." if mismatch else None
 
 
@@ -405,14 +412,10 @@ def nvfp4_linear(
     round_dynamic_scale: bool = False,
 ) -> torch.Tensor:
     """Use native FP4 GEMM, with on-device amax scaling when x_global_scale <= 0."""
-    native = _require_extension()
-    args = x, w_qdata, w_scales_swizzled, w_global_scale, bias, x_global_scale, dtype
-    if not round_dynamic_scale:
-        return native.nvfp4_linear(*args)
-    try:
-        return native.nvfp4_linear(*args, round_dynamic_scale=True)
-    except TypeError as exc:
-        raise RuntimeError("Rebuild the FusionRT extension to enable native NVFP4 activation scaling.") from exc
+    return _require_extension().nvfp4_linear(
+        x, w_qdata, w_scales_swizzled, w_global_scale, bias, x_global_scale, dtype,
+        round_dynamic_scale=round_dynamic_scale,
+    )
 
 
 def nvfp4_linear_bf16(x, qdata, scales, weight_scale, input_scale):
