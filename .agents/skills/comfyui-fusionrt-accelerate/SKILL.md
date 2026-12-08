@@ -12,7 +12,7 @@ description: 将现有 ComfyUI 工作流（JSON / API / 节点图）准确接入
 | 原工作流加载方式 | 加速改法 | 关键参数设置 |
 |---|---|---|
 | **方案 A：加载 GGUF 扩散模型**（替换原生 / `Unet Loader (GGUF)`） | 直接替换为 **`FusionRTGGUFLoader`**（显示名：`FusionRT GGUF Loader`） | `repack_for_mmq: true`（默认），`repack_q6_a: false`（`Q6_K` 省空间留 `false`），`dequant_dtype: "default"`，`attention_mode` 见第 4 节 |
-| **方案 B：保留原生 NVFP4 模型，或保留第三方 `ComfyUI-GGUF` 加载器** | 在模型输出端串联 **`FusionRTApplyOps`**（显示名：`Apply FusionRT Ops`） | 原生 BF16/FP16 模型在 RTX 50 系（`sm_120+`）上可设 `nvfp4: true`；`ComfyUI-GGUF` 保持 `nvfp4: false`；`strict: false`（调试验证时可临时开 `true` 排查回退） |
+| **方案 B：加载原生 `NVFP4`（`BF16/FP16` 计算）模型，或保留第三方 `ComfyUI-GGUF` 加载器** | 在模型输出端串联 **`FusionRTApplyOps`**（显示名：`Apply FusionRT Ops`） | 原生 `NVFP4` 模型在 RTX 50 系（`sm_120+`）上设 `nvfp4: true`；`ComfyUI-GGUF` 保持 `nvfp4: false`；`strict: false`（调试验证时可临时开 `true` 排查回退） |
 
 **严禁踩坑**：不要在 `FusionRT GGUF Loader` 后面再串 `Apply FusionRT Ops`（重复包装无效，且 `FusionRT GGUF Loader` 本身已直接管理打包权重、AIMDO/LowVRAM 卸载与注意力配置）。
 
