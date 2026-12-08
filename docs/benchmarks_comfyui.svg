@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="410" viewBox="0 0 960 410" role="img" aria-labelledby="title desc">
+<title id="title">ComfyUI-FusionRT Acceleration Summary</title>
+<desc id="desc">NVFP4 matrix compute and MiniMax-H3 video sampling speedup on RTX 5070 Ti Laptop 12 GB.</desc>
+<rect width="960" height="410" rx="16" fill="#0f172a"/>
+<g font-family="Segoe UI, Inter, Arial, sans-serif" fill="#f8fafc">
+<text x="32" y="42" font-size="22" font-weight="700">ComfyUI-FusionRT · Verified Speedups (RTX 5070 Ti 12 GB)</text>
+<text x="32" y="66" font-size="13.5" fill="#94a3b8">Packed execution vs baseline ComfyUI / comfy-kitchen paths</text>
+
+<rect x="32" y="84" width="12" height="12" rx="3" fill="#38bdf8"/>
+<text x="50" y="95" font-size="13">ComfyUI-FusionRT</text>
+<rect x="200" y="84" width="12" height="12" rx="3" fill="#f59e0b"/>
+<text x="218" y="95" font-size="13">Reference (comfy-kitchen / ComfyUI-GGUF)</text>
+<rect x="32" y="112" width="896" height="1" fill="#293850"/>
+
+<text x="32" y="140" font-size="16" font-weight="650">NVFP4 Linear Compute · qwen-attn (4096x4096x4096 bf16, dynamic scale)</text>
+<text x="928" y="140" font-size="12.5" fill="#38bdf8" text-anchor="end">1.35x faster (max error 0)</text>
+
+<text x="32" y="174" font-size="14" font-weight="600">FusionRT NVFP4</text>
+<rect x="250" y="160" width="520" height="16" rx="4" fill="#23324a"/>
+<rect x="250" y="160" width="435.07" height="16" rx="4" fill="#38bdf8"/>
+<text x="928" y="173" font-size="13.5" font-weight="600" fill="#38bdf8" text-anchor="end">200.8 TFLOP/s (0.684 ms)</text>
+
+<text x="32" y="206" font-size="14" font-weight="600">comfy-kitchen</text>
+<rect x="250" y="192" width="520" height="16" rx="4" fill="#23324a"/>
+<rect x="250" y="192" width="322.18" height="16" rx="4" fill="#f59e0b"/>
+<text x="928" y="205" font-size="13.5" font-weight="600" fill="#f59e0b" text-anchor="end">148.7 TFLOP/s (0.925 ms)</text>
+
+<rect x="32" y="232" width="896" height="1" fill="#293850"/>
+
+<text x="32" y="260" font-size="16" font-weight="650">End-to-End Video Sampling · MiniMax-H3 Q4_K (1344x768, 73f, 8-step Turbo)</text>
+<text x="928" y="260" font-size="12.5" fill="#38bdf8" text-anchor="end">1.21x faster · lower VRAM</text>
+
+<text x="32" y="294" font-size="14" font-weight="600">FusionRT (lowprec)</text>
+<rect x="250" y="280" width="520" height="16" rx="4" fill="#23324a"/>
+<rect x="250" y="280" width="390.69" height="16" rx="4" fill="#38bdf8"/>
+<text x="928" y="293" font-size="13.5" font-weight="600" fill="#38bdf8" text-anchor="end">248.55 s · 7.85 GB VRAM</text>
+
+<text x="32" y="326" font-size="14" font-weight="600">ComfyUI-GGUF</text>
+<rect x="250" y="312" width="520" height="16" rx="4" fill="#23324a"/>
+<rect x="250" y="312" width="473.88" height="16" rx="4" fill="#f59e0b"/>
+<text x="928" y="325" font-size="13.5" font-weight="600" fill="#f59e0b" text-anchor="end">301.49 s · 8.07 GB VRAM</text>
+
+<text x="32" y="376" font-size="12" fill="#94a3b8">Top panel: higher TFLOP/s is better. Bottom panel: shorter sampling wall time (seconds) is better.</text>
+</g></svg>
