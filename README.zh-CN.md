@@ -74,7 +74,7 @@ python tests/bench_nvfp4_vs_kitchen.py --comfyui-dir /path/to/ComfyUI --case qwe
 
 ## 生态项目
 
-[fusionrt](https://github.com/losewayy/fusionrt) · [inferpeak](https://github.com/losewayy/inferpeak) · [fusionrt-ui](https://github.com/losewayy/fusionrt-ui) · [kernprobe](https://github.com/losewayy/kernprobe)
+[fusionrt](https://github.com/losewayy/fusionrt) · [fusionrt WebUI](https://github.com/losewayy/fusionrt/tree/main/webui) · [inferpeak](https://github.com/losewayy/inferpeak) · [kernprobe](https://github.com/losewayy/kernprobe)
 
 ## License
 

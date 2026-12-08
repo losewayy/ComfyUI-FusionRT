@@ -68,7 +68,7 @@ Set `FUSIONRT_CUDA_ARCHITECTURES=120-real` in an x64 MSVC developer shell when t
 
 ## Ecosystem
 
-[fusionrt](https://github.com/losewayy/fusionrt) · [inferpeak](https://github.com/losewayy/inferpeak) · [fusionrt-ui](https://github.com/losewayy/fusionrt-ui) · [kernprobe](https://github.com/losewayy/kernprobe)
+[fusionrt](https://github.com/losewayy/fusionrt) · [fusionrt WebUI](https://github.com/losewayy/fusionrt/tree/main/webui) · [inferpeak](https://github.com/losewayy/inferpeak) · [kernprobe](https://github.com/losewayy/kernprobe)
 
 ## License
 
