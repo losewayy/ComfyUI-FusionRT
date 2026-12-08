@@ -14,6 +14,28 @@ from setuptools import Distribution
 
 
 class BuildCacheTests(unittest.TestCase):
+    def test_fingerprint_tracks_ops_includes_not_model_sources(self):
+        module = Path(__file__).resolve().parents[1] / "fusionrt_comfy" / "_build_fingerprint.py"
+        fingerprint = runpy.run_path(str(module))["source_fingerprint"]
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory)
+            (source / "CMakeLists.txt").write_text(
+                "add_library(fusionrt_ops STATIC src/linear.cu)\n"
+                "if(FUSIONRT_BUILD_OPS_ONLY)\n  return()\nendif()\n"
+                "add_library(fusionrt_model STATIC src/model.cpp)\n",
+                encoding="ascii",
+            )
+            (source / "src").mkdir()
+            (source / "src/linear.cu").write_text('#include "tile.cuh"\n', encoding="ascii")
+            tile = source / "src/tile.cuh"
+            tile.write_text("// ops header\n", encoding="ascii")
+            before = fingerprint(source)
+
+            (source / "src/model.cpp").write_text("// unrelated model\n", encoding="ascii")
+            self.assertEqual(fingerprint(source), before)
+            tile.write_text("// modified ops header\n", encoding="ascii")
+            self.assertNotEqual(fingerprint(source), before)
+
     def test_source_switch_reuses_only_the_matching_cmake_cache_and_refreshes_binding(self):
         setup = Path(__file__).resolve().parents[1] / "setup.py"
         with tempfile.TemporaryDirectory() as directory:

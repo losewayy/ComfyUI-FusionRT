@@ -33,6 +33,8 @@ python setup.py build_ext --inplace
 
 `FUSIONRT_CUDA_ARCHITECTURES` defaults to `native`. The build isolates CMake caches by source checkout, toolkit, compiler, PyTorch ABI, and CUDA targets. Rebuild and restart ComfyUI when changing one of these inputs. `ops_bridge.fusionrt_build_manifest()` reports the settings linked into the imported extension.
 
+The extension statically links the standalone `fusionrt_ops` target from `FUSIONRT_DIR`; it does not vendor the kernels. In an x64 MSVC developer shell, set `FUSIONRT_CUDA_ARCHITECTURES=120-real` to build for Blackwell without asking CMake to detect the GPU architecture. FusionRT `44aff7d` builds the additional `sm_120f` NVFP4 kernels with CUDA 13.4. The four-block expert prefetch is for grouped MoE; the existing dense DiT NVFP4 nodes still use their linear path.
+
 After updating the plugin, rebuild if ComfyUI reports an incompatible extension ABI or a missing build manifest. The loader keeps GGUF header metadata available while disabling native dispatch.
 
 ## GGUF repack cache

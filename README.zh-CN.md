@@ -35,6 +35,8 @@ python setup.py build_ext --inplace
 
 `FUSIONRT_CUDA_ARCHITECTURES` 默认为 `native`。构建按源码目录、CUDA 工具包、编译器、PyTorch ABI 和目标架构划分 CMake 缓存。变更这些设置后重新编译并重启 ComfyUI。用 `ops_bridge.fusionrt_build_manifest()` 查看已加载扩展的构建信息。
 
+扩展从 `FUSIONRT_DIR` 静态链接独立的 `fusionrt_ops` 目标，不复制内核源码。在 x64 MSVC 开发环境中设置 `FUSIONRT_CUDA_ARCHITECTURES=120-real`，即可为 Blackwell 编译，无需让 CMake 自动探测 GPU 架构。FusionRT `44aff7d` 可用 CUDA 13.4 编译额外的 `sm_120f` NVFP4 内核。4-block 专家预取用于分组 MoE，现有 DiT 的稠密 NVFP4 节点仍走原有线性层路径。
+
 更新插件后，若 ComfyUI 提示扩展 ABI 不兼容或缺少构建清单，重新编译扩展。此时仍可读取 GGUF 文件头，原生算子不可用。
 
 ## GGUF 重排缓存
