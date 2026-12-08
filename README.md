@@ -20,7 +20,7 @@ This is an early personal research project for running quantized GGUF diffusion 
 - **Runtime GGUF fallback**: Enable `strict` on either FusionRT GGUF loader to reject dense CUDA fallback for an already packed weight. The default permits fallback and logs the reason. CPU execution and weights loaded directly as dense are supported in both modes.
 - **Optional attention**: Both MODEL nodes expose `attention_mode`. `auto` uses FusionRT's native-precision non-causal attention when available and preserves existing overrides. `fusionrt` prefers FusionRT, `fusionrt_lowprec` opts into INT8 Q/K, `fusionrt_fp8_pv` opts into experimental INT8 Q/K plus E4M3 P/V on SM 120, and `default` leaves attention to the host or other nodes. Check workflow quality and scratch headroom before using FP8 P/V. `Apply FusionRT Sol VAE` uses the same native-precision kernel for compatible dense decoder windows; ConvRot INT8 keeps its native path. Older FusionRT builds and unsupported calls fall back without copying Q/K/V.
 - **Native NVFP4 (`sm_120+`)**: Enable `nvfp4` in `Apply FusionRT Ops` on bias-free BF16/FP16 linear layers to dispatch `ops_bridge.nvfp4_*` cuBLASLt FP4 kernels. Dynamic scaling stays on the GPU and rounds the scale in the activation dtype. FP4 quantization ties can still round differently from `comfy-kitchen`.
-- **Tested references**: Verified on `MiniMax-H3` `fl2va_pruned-Q4_K` + 8-step Turbo LoRA + Sol VAE INT8 (`1344x768`, 73 frames @ 24 fps, Euler Simple, RTX 5070 Ti Laptop 12 GB: `248.55 s` 8-step sampling / `7.85 GB` peak VRAM with `fusionrt_lowprec` INT8 Q/K attention vs `301.49 s` / `8.07 GB` on `ComfyUI-GGUF`, `1.21x` faster sampling), `Qwen-Image-2.1` `Q6_K` (1024x1024, 8 Euler Simple steps, CFG 4), and `FLUX.2-klein-4b-nvfp4` single-step / layer projections against `ComfyUI-GGUF` and `comfy-kitchen`.
+- **Tested references**: Verified on `MiniMax-H3` `fl2va_pruned-Q4_K` + 8-step Turbo LoRA + Sol VAE INT8 (`1344x768`, 73 frames @ 24 fps, Euler Simple, RTX 5070 Ti Laptop 12 GB: `248.55 s` 8-step sampling / `7.85 GB` peak VRAM with `fusionrt_lowprec` INT8 Q/K attention vs `301.49 s` / `8.07 GB` on `ComfyUI-GGUF`, `1.21x` faster sampling), `Qwen-Image-2.1` `Q6_K` (1024x1024, 8 Euler Simple steps, CFG 4), and `FLUX.2-klein-4b-nvfp4` single-step / layer projections against `ComfyUI-GGUF` and `comfy-kitchen`. On 2026-12-08 against `fusionrt` `28f49fe` (`4bae0b6` kernels), NVFP4 numerics (`test_numerics.py -k nvfp4`) passed 5/5 (`float16` `rel_l2=0`, `bfloat16` `rel_l2=1.03688e-07`), and `qwen-attn` (`M=K=N=4096`, `bf16`, dynamic input scale) measured `0.684 ms` / `200.8 TFLOP/s` vs `comfy-kitchen` `0.925 ms` / `148.7 TFLOP/s` (`max error 0`, `RMSE 0`, `cosine 1.00000012`).
 - **Known limits**: Packed models do not support checkpoint export via `Model Save`. Host support for external models such as `MiniMax-H3`, `MiniMax-H3-Image`, or `MOSS-Image` depends on upstream ComfyUI loaders.
 
 ## Install and build
@@ -33,9 +33,18 @@ python setup.py build_ext --inplace
 
 `FUSIONRT_CUDA_ARCHITECTURES` defaults to `native`. The build isolates CMake caches by source checkout, toolkit, compiler, PyTorch ABI, and CUDA targets. Rebuild and restart ComfyUI when changing one of these inputs. `ops_bridge.fusionrt_build_manifest()` reports the settings linked into the imported extension.
 
-The extension statically links the standalone `fusionrt_ops` target from `FUSIONRT_DIR`; it does not vendor the kernels. In an x64 MSVC developer shell, set `FUSIONRT_CUDA_ARCHITECTURES=120-real` to build for Blackwell without asking CMake to detect the GPU architecture. FusionRT `44aff7d` builds the additional `sm_120f` NVFP4 kernels with CUDA 13.4. The four-block expert prefetch is for grouped MoE; the existing dense DiT NVFP4 nodes still use their linear path.
+The extension statically links the standalone `fusionrt_ops` target from `FUSIONRT_DIR`; it does not vendor the kernels. In an x64 MSVC developer shell, set `FUSIONRT_CUDA_ARCHITECTURES=120-real` to build for Blackwell without asking CMake to detect the GPU architecture. Tested against FusionRT `28f49fe` (`4bae0b6` kernels; `sm_120f` NVFP4 kernels built with CUDA 13.4). The four-block expert prefetch is for grouped MoE; the existing dense DiT NVFP4 nodes still use their linear path.
 
 After updating the plugin, rebuild if ComfyUI reports an incompatible extension ABI or a missing build manifest. The loader keeps GGUF header metadata available while disabling native dispatch.
+
+## Agent workflow skill
+
+This repository ships a built-in workflow wiring skill at [.agents/skills/comfyui-fusionrt-accelerate/SKILL.md](.agents/skills/comfyui-fusionrt-accelerate/SKILL.md). When converting an existing ComfyUI workflow JSON/graph to FusionRT nodes, it enforces:
+
+1. Replacing the diffusion GGUF loader with `FusionRTGGUFLoader`, or appending `FusionRTApplyOps` (`nvfp4: true` on RTX 50 series BF16/FP16 models; never chaining both on the same model).
+2. Replacing supported `.gguf` text encoders (`qwen_image`, `minimax`, `moss_image`) with `FusionRTGGUFCLIPLoader`.
+3. Swapping all `Load LoRA` nodes on packed models to `FusionRTLoRABypass` to prevent dense host-patch fallbacks.
+4. Selecting `attention_mode` (`fusionrt`, `fusionrt_lowprec`, etc.) and adding `FusionRTApplySolVAE` only for Sol-H3 VAE workflows.
 
 ## GGUF repack cache
 
