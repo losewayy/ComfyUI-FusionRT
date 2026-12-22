@@ -66,6 +66,9 @@ class BuildCacheTests(unittest.TestCase):
                         build_dir = Path(command[command.index("-B") + 1])
                         build_dir.mkdir(parents=True, exist_ok=True)
                         build_dirs.append(build_dir)
+                        if len(build_dirs) == 1:
+                            (build_dir / "fusionrt_ops_cuda.txt").write_text(
+                                "path with spaces/nvrtc.lib\nnvml.lib\n", encoding="utf-8")
 
                 def version(command, **_):
                     return "14.2.0" if command[0] == str(compiler) else "release 13.4, V13.4.67"
@@ -77,10 +80,16 @@ class BuildCacheTests(unittest.TestCase):
                     for source, arch in [(sources[0], "80-real"), (sources[1], "80-real"),
                                          (sources[0], "120-real"), (sources[0], "80-real")]:
                         cls.build_extensions.__globals__.update(FUSIONRT_DIR=source, CUDA_ARCHITECTURES=arch)
-                        extension = SimpleNamespace(extra_objects=[], include_dirs=[], depends=[])
+                        extension = SimpleNamespace(extra_objects=[], include_dirs=[], depends=[], libraries=[])
                         command = cls(Distribution(), use_ninja=False)
                         command.extensions = [extension]
                         command.build_extensions()
+                        if len(build_dirs) == 1:
+                            self.assertEqual(extension.extra_objects[1:], ["path with spaces/nvrtc.lib", "nvml.lib"])
+                            self.assertFalse(extension.libraries)
+                        else:
+                            self.assertEqual(len(extension.extra_objects), 1)
+                            self.assertEqual(extension.libraries, ["cuda", "cublas", "cublasLt"])
                         library, header = map(Path, extension.depends)
                         self.assertEqual(library.parent, build_dirs[-1])
                         self.assertEqual(header.parent, library.parent)

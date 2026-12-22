@@ -249,6 +249,19 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(bridge.FORMAT_IDS, {"Q8_0": 3})
         self.assertEqual(bridge.row_bytes_for("Q4_K", 256), 144)
 
+    def test_rebuild_warning_tracks_source_digest_across_commits(self):
+        bridge = self.bridge
+        with (
+            patch.object(bridge, "fusionrt_build_fingerprint", return_value="git=old sha256=abc"),
+            patch.object(Path, "is_file", return_value=True),
+            patch.object(bridge, "source_fingerprint", side_effect=["git=new sha256=abc", "git=new sha256=def"]),
+            patch.object(bridge._LOG, "warning") as warning,
+        ):
+            bridge._log_build_fingerprint()
+            warning.assert_not_called()
+            bridge._log_build_fingerprint()
+            warning.assert_called_once()
+
     def test_fingerprint_read_error_does_not_log_source_path(self):
         from errno import EACCES
 

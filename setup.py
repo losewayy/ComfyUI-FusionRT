@@ -139,6 +139,9 @@ class FusionRTBuildExtension(BuildExtension):
         else:
             configure.append(f"-DFUSIONRT_GLIBCXX_USE_CXX11_ABI={manifest['cxx11_abi']}")
         fingerprint = _fingerprint["source_fingerprint"](FUSIONRT_DIR)
+        cuda_files = build_dir / "fusionrt_ops_cuda.txt"
+        # The same build directory can be reused after switching to an older checkout.
+        cuda_files.unlink(missing_ok=True)
         subprocess.run(configure, check=True)
 
         build_env = os.environ.copy()
@@ -162,6 +165,10 @@ class FusionRTBuildExtension(BuildExtension):
         library = build_dir / ("fusionrt_ops.lib" if WINDOWS else "libfusionrt_ops.a")
         for extension in self.extensions:
             extension.extra_objects.append(str(library))
+            if cuda_files.is_file():
+                extension.extra_objects.extend(cuda_files.read_text(encoding="utf-8").splitlines())
+            else:
+                extension.libraries.extend(["cuda", "cublas", "cublasLt"])
             extension.include_dirs.append(str(build_dir))
             extension.depends.extend((str(library), str(header)))
         # The output module has a stable import name even when returning to an older cache.
@@ -185,7 +192,6 @@ setup(
         sources=["csrc/fusionrt_ops_ext.cpp"],
         include_dirs=[str(FUSIONRT_DIR / "include")],
         library_dirs=cuda_driver_stub_dirs(),
-        libraries=["cuda", "cublas", "cublasLt"],
         define_macros=ARCH_MACROS,
         extra_compile_args={"cxx": ["/std:c++20", "/MD", "/utf-8"] if WINDOWS else ["-std=c++20"]},
     )],

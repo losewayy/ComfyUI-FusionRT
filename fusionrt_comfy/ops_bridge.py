@@ -208,7 +208,8 @@ def _log_build_fingerprint():
         _LOG.debug("Could not fingerprint the local FusionRT sources (%s, errno %s).",
                    type(exc).__name__, exc.errno)
         return
-    if compiled != current:
+    # A commit outside fusionrt_ops changes HEAD but leaves the source digest intact.
+    if compiled.split(" sha256=", 1)[-1] != current.split(" sha256=", 1)[-1]:
         _LOG.warning(
             "FusionRT extension build (%s) differs from local sources (%s). "
             "Rebuild with `python setup.py build_ext --inplace` and restart ComfyUI.",
