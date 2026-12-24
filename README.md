@@ -56,6 +56,8 @@ Optional GGUF CPU repack cache: set `FUSIONRT_REPACK_CACHE_DIR` (`FUSIONRT_REPAC
 
 Requires ComfyUI (`7c78b56`+), Python 3.12 + CUDA PyTorch, CMake 3.24+, Ninja, C++20, CUDA Toolkit 12.0+ (`12.8+` and `sm_120+` for `NVFP4`), and [fusionrt](https://github.com/losewayy/fusionrt).
 
+Run these commands in the Python environment with ComfyUI and its dependencies installed, including `gguf`. For a source checkout, add the ComfyUI root to `PYTHONPATH` so tests can import `comfy`.
+
 ```bash
 python setup.py build_ext --inplace
 

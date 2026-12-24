@@ -1,6 +1,6 @@
 # ComfyUI-FusionRT
 
-面向 ComfyUI 的紧凑量化线性层与原生 `NVFP4` 加速插件，底层由 [fusionrt](https://github.com/losewayy/fusionrt)（`fusionrt_ops`）驱动。
+面向 ComfyUI 的紧凑量化线性层与原生 `NVFP4` 加速插件，底层由 [fusionrt](https://github.com/losewayy/fusionrt/blob/main/README.zh-CN.md)（`fusionrt_ops`）驱动。
 
 [English](README.md) | 简体中文
 
@@ -60,7 +60,9 @@ flowchart LR
 
 ## 编译与测试
 
-需要 ComfyUI（`7c78b56`+）、Python 3.12 + CUDA PyTorch、CMake 3.24+、Ninja、C++20、CUDA Toolkit 12.0+（`NVFP4` 需 12.8+ 与 `sm_120+`）以及同级 [fusionrt](https://github.com/losewayy/fusionrt) 源码。
+需要 ComfyUI（`7c78b56`+）、Python 3.12 + CUDA PyTorch、CMake 3.24+、Ninja、C++20、CUDA Toolkit 12.0+（`NVFP4` 需 12.8+ 与 `sm_120+`）以及同级 [fusionrt](https://github.com/losewayy/fusionrt/blob/main/README.zh-CN.md) 源码。
+
+在安装了 ComfyUI 及其依赖的 Python 环境中运行。若从源码运行，将 ComfyUI 根目录加入 `PYTHONPATH`，以便测试导入 `comfy` 和 `gguf`。
 
 ```bash
 python setup.py build_ext --inplace
@@ -74,7 +76,7 @@ python tests/bench_nvfp4_vs_kitchen.py --comfyui-dir /path/to/ComfyUI --case qwe
 
 ## 生态项目
 
-[fusionrt](https://github.com/losewayy/fusionrt) · [fusionrt WebUI](https://github.com/losewayy/fusionrt/tree/main/webui) · [inferpeak](https://github.com/losewayy/inferpeak) · [kernprobe](https://github.com/losewayy/kernprobe)
+[fusionrt](https://github.com/losewayy/fusionrt/blob/main/README.zh-CN.md) · [fusionrt WebUI](https://github.com/losewayy/fusionrt/blob/main/webui/README.zh-CN.md) · [inferpeak](https://github.com/losewayy/inferpeak/blob/main/README.zh-CN.md) · [kernprobe](https://github.com/losewayy/kernprobe/blob/main/README.zh-CN.md)
 
 ## License
 
