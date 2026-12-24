@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+    branches: [main, dev]
+
+jobs:
+  bilingual-docs:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: project
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: losewayy/fusionrt
+          ref: 6928d0c1b7f12681b3650d4c6ecc866ac6c7c080
+          path: checks
+          sparse-checkout: scripts/check_docs.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - run: python3 checks/scripts/check_docs.py project
+
+  cpu-tests:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Test cache behavior
+        run: python -m unittest discover -s tests -p test_repack_cache.py -v
+      - name: Install CPU build test dependencies
+        run: |
+          python -m pip install setuptools numpy
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - name: Test native build configuration with a simulated toolkit
+        run: python -m unittest discover -s tests -p test_build_hygiene.py -v
